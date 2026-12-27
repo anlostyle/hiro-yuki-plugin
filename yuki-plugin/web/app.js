@@ -451,6 +451,7 @@
   }
 
   var IMPORT_BATCH_SIZE = 15;
+  var SERVER_BATCH_CHUNK_SIZE = 100;
   var AUTO_BATCH_COOLDOWN_SECS = 20;
   var importRunning = false;
   var autoStopRequested = false;
@@ -463,6 +464,13 @@
       if (singleBtn) singleBtn.disabled = true;
       if (autoBtn) autoBtn.disabled = true;
       if (recBtn) recBtn.disabled = true;
+    } else if (mode === "server_batch") {
+      if (singleBtn) singleBtn.disabled = true;
+      if (autoBtn) {
+        autoBtn.disabled = true;
+        autoBtn.textContent = "正在交给 Yuki 后台队列…";
+      }
+      if (recBtn) recBtn.disabled = true;
     } else if (mode === "auto") {
       if (singleBtn) singleBtn.disabled = true;
       if (autoBtn) {
@@ -474,10 +482,118 @@
       if (singleBtn) singleBtn.disabled = false;
       if (autoBtn) {
         autoBtn.disabled = false;
-        autoBtn.textContent = "全部自动提交（可暂停）";
+        autoBtn.textContent = "全部后台入队（可切页/关浏览器）";
       }
       if (recBtn) recBtn.disabled = false;
     }
+  }
+
+  function buildBatchImportItem(track) {
+    var item = {
+      plugin_id: "hiro-apple-music",
+      ref_id: track.ref_id,
+      title: track.title || undefined,
+      artist: track.artist || undefined,
+      artists: Array.isArray(track.artists) && track.artists.length ? track.artists : undefined,
+      album: track.album || undefined,
+      platform: "apple_music",
+      duration_ms: typeof track.duration_ms === "number" && track.duration_ms > 0 ? track.duration_ms : undefined,
+      cover_url: track.cover_url || undefined,
+      isrc: track.isrc || undefined,
+    };
+    if (typeof track.duration_ms === "number" && track.duration_ms >= 1000) {
+      item.expected_duration_secs = Math.round(track.duration_ms / 1000);
+    }
+    return item;
+  }
+
+  async function tryServerBatchEnqueueAll() {
+    var prog = $("subsProgress");
+    var listData = await callAction("subscriptions.tracks", { state: "pending", limit: 1000 }, "读取待下载曲目失败");
+    var list = Array.isArray(listData.items) ? listData.items : [];
+    if (!list.length) {
+      return { supported: true, empty: true, total: 0, queued: 0, skipped: 0, failed: 0, batchesCount: 0, delayedCount: 0 };
+    }
+    var totalQueued = 0, totalSkipped = 0, totalFailed = 0, totalBatches = 0, totalDelayed = 0;
+    var chunks = [];
+    for (var i = 0; i < list.length; i += SERVER_BATCH_CHUNK_SIZE) {
+      chunks.push(list.slice(i, i + SERVER_BATCH_CHUNK_SIZE));
+    }
+    for (var c = 0; c < chunks.length; c += 1) {
+      var chunk = chunks[c];
+      if (prog) {
+        prog.textContent = "正在交给 Yuki 后台队列（第 " + (c + 1) + "/" + chunks.length + " 批，共 " + list.length + " 首）…";
+      }
+      var resp;
+      try {
+        resp = await fetch("/api/sources/import/batch", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ items: chunk.map(buildBatchImportItem) }),
+        });
+      } catch (_) {
+        if (c === 0) return { supported: false };
+        break;
+      }
+      if (!resp || !resp.ok) {
+        // First chunk rejected (e.g. auth/endpoint unavailable) -> seamlessly fall back to postMessage loop.
+        if (c === 0) return { supported: false, status: resp ? resp.status : 0 };
+        break;
+      }
+      var body = {};
+      try { body = await resp.json(); } catch (_) { body = {}; }
+      if (body && body.ok === false) {
+        if (c === 0) return { supported: false, message: (body.error && body.error.message) || body.message || "" };
+        break;
+      }
+      var jobIds = Array.isArray(body && body.job_ids)
+        ? body.job_ids
+        : (Array.isArray(body && body.jobs) ? body.jobs.map(function (j) { return j && j.job_id; }).filter(Boolean) : []);
+      var queued = Number((body && typeof body.queued === "number" ? body.queued : jobIds.length) || 0);
+      var skipped = Number((body && body.skipped) || 0);
+      var failed = Number((body && body.failed) || 0);
+      totalQueued += queued;
+      totalSkipped += skipped;
+      totalFailed += failed;
+      totalBatches += Number((body && body.batches_count) || 1);
+      totalDelayed += Number((body && body.scheduled_delayed_count) || 0);
+
+      // Mark tracks in local subscription DB based on per-item results if provided, else chunk summary.
+      var perItem = Array.isArray(body && body.results) ? body.results : (Array.isArray(body && body.items) ? body.items : null);
+      if (perItem && perItem.length === chunk.length) {
+        var impRefs = [], qRefs = [], failRefs = [];
+        for (var k = 0; k < chunk.length; k += 1) {
+          var rItem = perItem[k] || {};
+          var refId = chunk[k].ref_id;
+          if (rItem.skipped || rItem.duplicate || rItem.status === "skipped") impRefs.push(refId);
+          else if (rItem.ok === false || rItem.error || rItem.status === "failed") failRefs.push(refId);
+          else qRefs.push(refId);
+        }
+        if (impRefs.length) await callAction("subscriptions.mark", { ref_ids: impRefs, state: "imported" });
+        if (qRefs.length) await callAction("subscriptions.mark", { ref_ids: qRefs, state: "queued" });
+        if (failRefs.length) await callAction("subscriptions.mark", { ref_ids: failRefs, state: "failed" });
+      } else {
+        var chunkRefs = chunk.map(function (t) { return t.ref_id; });
+        if (failed > 0 && queued === 0 && skipped === 0) {
+          await callAction("subscriptions.mark", { ref_ids: chunkRefs, state: "failed" });
+        } else if (queued === 0 && skipped > 0 && failed === 0) {
+          await callAction("subscriptions.mark", { ref_ids: chunkRefs, state: "imported" });
+        } else {
+          await callAction("subscriptions.mark", { ref_ids: chunkRefs, state: "queued" });
+        }
+      }
+    }
+    return {
+      supported: true,
+      empty: false,
+      total: list.length,
+      queued: totalQueued,
+      skipped: totalSkipped,
+      failed: totalFailed,
+      batchesCount: totalBatches,
+      delayedCount: totalDelayed,
+    };
   }
 
   function sleepInterruptible(secs, onTick) {
@@ -551,7 +667,7 @@
       }
       var summary = "本批提交完成：新提交 " + r.ok + " 首，已在曲库 " + r.dup + " 首，失败 " + r.fail + " 首。";
       if (r.fail && r.lastErr) summary += "（最近错误：" + r.lastErr + "）";
-      else summary += "可点「全部自动提交」连续收完剩余曲目。";
+      else summary += "可点「全部后台入队」一次性交给 Yuki 后台下载。";
       subsMsg(summary, r.fail ? "warn" : "ok");
       await loadSubscriptions({ skipReconcile: true });
     } catch (err) {
@@ -572,10 +688,36 @@
     }
     importRunning = true;
     autoStopRequested = false;
-    setImportButtonsState("auto");
-    var totalOk = 0, totalDup = 0, totalFail = 0, batches = 0, lastErr = "";
-    var attempted = new Set();
+    setImportButtonsState("server_batch");
     try {
+      // 优先走 Yuki 原生后台持久化批量入队（/api/sources/import/batch）：
+      // 几秒内全部写入群晖 Yuki 后台队列，自带防风控限流与延迟调度，切页面或关闭浏览器也不中断。
+      var batchRes = await tryServerBatchEnqueueAll();
+      if (batchRes && batchRes.supported) {
+        if (prog) prog.textContent = "";
+        if (batchRes.empty) {
+          subsMsg("没有待下载的曲目。", "ok");
+        } else {
+          var msg = "全部后台入队完成！已交由群晖 Yuki 后台队列处理：入队 " + batchRes.queued + " 首";
+          if (batchRes.skipped > 0) msg += "，曲库已有跳过 " + batchRes.skipped + " 首";
+          if (batchRes.failed > 0) msg += "，失败 " + batchRes.failed + " 首";
+          if (batchRes.batchesCount > 1) {
+            msg += "（Yuki 后台自动分 " + batchRes.batchesCount + " 批" +
+              (batchRes.delayedCount > 0 ? "，含 " + batchRes.delayedCount + " 首持久化延迟调度" : "") + "）";
+          }
+          msg += "。现在可放心切换页面或关闭浏览器，到「任务」页可随时查看下载进度。";
+          subsMsg(msg, batchRes.failed ? "warn" : "ok");
+          await loadSubscriptions({ skipReconcile: true });
+          reconcileImported({ silent: true });
+        }
+        return;
+      }
+
+      // 降级兜底：若当前宿主环境不支持直接批量入队，自动回退到前端节流分批模式
+      setImportButtonsState("auto");
+      subsMsg("当前环境暂不支持服务端一键批量入队，已自动切换为前端分批模式（请保持本页打开，随时可暂停）…", "warn");
+      var totalOk = 0, totalDup = 0, totalFail = 0, batches = 0, lastErr = "";
+      var attempted = new Set();
       while (!autoStopRequested) {
         batches += 1;
         var r = await runOneImportBatch({
@@ -618,7 +760,6 @@
           "第 " + batches + " 批完成（累计新提交 " + totalOk + " · 已在库 " + totalDup + " · 失败 " + totalFail + "），准备继续下一批…",
           "ok"
         );
-        // 如果本批全是已在曲库跳过的歌，只需短暂停顿 1 秒；否则节流等待 20 秒让 Yuki 消化下载队列
         var waitSecs = r.ok > 0 ? AUTO_BATCH_COOLDOWN_SECS : 1;
         var keptGoing = await sleepInterruptible(waitSecs, function (left) {
           if (prog) prog.textContent = "节流等待 " + left + "s 后自动提交下一批（随时可点暂停）…";
@@ -634,7 +775,7 @@
       }
     } catch (err) {
       if (prog) prog.textContent = "";
-      subsMsg("自动提交中断：" + (err && err.message ? err.message : String(err)), "err");
+      subsMsg("后台入队中断：" + (err && err.message ? err.message : String(err)), "err");
     } finally {
       importRunning = false;
       autoStopRequested = false;

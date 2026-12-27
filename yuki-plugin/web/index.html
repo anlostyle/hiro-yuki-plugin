@@ -68,7 +68,7 @@
         <h2 class="yk-card-title">歌手订阅</h2>
         <span class="yk-badge" id="subsBadge">未加载</span>
       </div>
-      <p class="lead">订阅歌手后，插件会定期列出其正专 + 单曲（默认跳过 Live / 演唱会 / 伴奏 / Kala / 卡拉OK / 纯音乐 / 钢琴版 / Demo / 电影原声带 OST 及非本歌手曲目），你可以一键连续自动分批提交给 Yuki 入库。</p>
+      <p class="lead">订阅歌手后，插件会定期列出其正专 + 单曲（默认跳过 Live / 演唱会 / 伴奏 / Kala / 卡拉OK / 纯音乐 / 钢琴版 / Demo / 电影原声带 OST 及非本歌手曲目），点「全部后台入队」可直接交给群晖 Yuki 后台队列持续下载，切页面或关闭浏览器也不会中断。</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;">
         <input class="yk-input" id="subsQuery" type="text" placeholder="搜索歌手，例如 周杰伦" style="flex:1;min-width:180px;" />
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsSearchBtn" type="button">搜索歌手</button>
@@ -85,7 +85,7 @@
       </div>
       <div class="msg" id="subsMsg" role="status"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
-        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsAutoImportBtn" type="button">全部自动提交（可暂停）</button>
+        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsAutoImportBtn" type="button">全部后台入队（可切页/关浏览器）</button>
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsImportBtn" type="button">仅提交一批（15 首）</button>
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsReconcileBtn" type="button">对账已入库</button>
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsRefreshBtn" type="button">刷新列表</button>
@@ -100,6 +100,6 @@
   </main>
 
   <script src="/assets/ui-kit.js"></script>
-  <script src="./app.js?v=0.4.6"></script>
+  <script src="./app.js?v=0.4.7"></script>
 </body>
 </html>

@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 SERVICE = "hiro-bridge"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 PLUGIN_ID = "hiro-apple-music"
 MAX_BODY_BYTES = 256 * 1024
 MAX_ITUNES_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -1365,6 +1365,24 @@ class HiroBridge:
             sys.stderr.flush()
             return False
 
+    def _maybe_schedule_retag_locked(self, key: str) -> bool:
+        job = self.jobs.get(key)
+        if not job or job.get("status") != "ready":
+            return False
+        if self.cfg.output_format != "flac":
+            return False
+        path = self.files_dir / str(job.get("file") or "")
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        if path.suffix.lower() not in (".flac", ".m4a", ".mp4"):
+            return False
+        desired_meta = self._desired_tag_meta(job)
+        if not desired_meta or job.get("tagged_meta") == desired_meta:
+            return False
+        job.update({"status": "queued", "retag_only": True, "error": None, "updated_at": now_ts()})
+        self._save_jobs_locked()
+        return True
+
     def _ensure_job(self, track: dict[str, Any], quality: str) -> dict[str, Any]:
         url = track["view_url"]
         key = self._job_key(url, quality)
@@ -1409,18 +1427,11 @@ class HiroBridge:
                 if not path.is_file() or path.stat().st_size <= 0:
                     job.update({"status": "queued", "retag_only": False, "tagged_meta": None, "error": None, "attempts": 0, "file": ""})
                     submit = True
+                    self._save_jobs_locked()
+                elif self._maybe_schedule_retag_locked(key):
+                    submit = True
                 else:
-                    desired_meta = self._desired_tag_meta(job)
-                    ext = path.suffix.lower()
-                    if (
-                        self.cfg.output_format == "flac"
-                        and desired_meta
-                        and job.get("tagged_meta") != desired_meta
-                        and ext in (".flac", ".m4a", ".mp4")
-                    ):
-                        job.update({"status": "queued", "retag_only": True, "error": None, "updated_at": now_ts()})
-                        submit = True
-                self._save_jobs_locked()
+                    self._save_jobs_locked()
             elif job.get("status") == "error":
                 for field in ("title", "artist", "album", "album_artist"):
                     val = clean_one_line(track.get(field), 300)
@@ -1637,9 +1648,44 @@ class HiroBridge:
             job.update({"status": "error", "error": message, "updated_at": now_ts()})
             self._save_jobs_locked()
 
+    def _maybe_refresh_job_meta_from_amp(self, key: str) -> None:
+        """If a legacy cached job has no tagged_meta and non-CJK title, try upgrading its metadata via amp-api."""
+        with self.lock:
+            job = self.jobs.get(key)
+            if not job or job.get("status") != "ready" or job.get("tagged_meta"):
+                return
+            if not self.cfg.amp_search or has_cjk(job.get("title")):
+                return
+            ref_id = str(job.get("ref_id") or "")
+            url = str(job.get("url") or "")
+        track_id = ""
+        if ref_id.lower().startswith("itunes:"):
+            track_id = re.sub(r"\D", "", ref_id.split(":", 1)[1])
+        elif ref_id.isdigit():
+            track_id = ref_id
+        elif url:
+            track_id = extract_apple_track_id(url)
+        if not track_id:
+            return
+        upgraded = self._lookup_track_localized(track_id)
+        if not upgraded or not upgraded.get("lang"):
+            return
+        self._remember_track(upgraded)
+        with self.lock:
+            job = self.jobs.get(key)
+            if not job:
+                return
+            for field in ("title", "artist", "album", "album_artist"):
+                val = clean_one_line(upgraded.get(field), 300)
+                if val:
+                    job[field] = val
+            self._save_jobs_locked()
+
     def wait_for_job(self, token: str) -> dict[str, Any]:
         deadline = time.monotonic() + self.cfg.file_wait_secs
+        checked_retag = False
         while True:
+            submit_key: str | None = None
             with self.lock:
                 key = self.token_to_key.get(token)
                 job = dict(self.jobs.get(key) or {}) if key else {}
@@ -1647,6 +1693,18 @@ class HiroBridge:
                 raise BridgeError("not_found", "文件令牌不存在或已失效", 404)
             status = job.get("status")
             if status == "ready":
+                if not checked_retag and key and self.cfg.output_format == "flac":
+                    checked_retag = True
+                    # Yuki's Retry button requests /file/<token> directly without calling /resolve;
+                    # ensure legacy cached files still get localized tags embedded before streaming.
+                    self._maybe_refresh_job_meta_from_amp(key)
+                    with self.lock:
+                        if self._maybe_schedule_retag_locked(key):
+                            submit_key = key
+                    if submit_key and not self.stopping.is_set():
+                        self.executor.submit(self._run_job, submit_key)
+                        time.sleep(0.05)
+                        continue
                 return job
             if status == "error":
                 raise BridgeError("download_failed", f"Hiro 下载失败：{clean_one_line(job.get('error'), 500)}", 502)

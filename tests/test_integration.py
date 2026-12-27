@@ -861,6 +861,72 @@ class FlacLocalizedTagTests(IntegrationTestCase):
         saved = json.loads((bridge.cache_dir / "jobs.json").read_text(encoding="utf-8"))
         self.assertEqual(saved[key]["tagged_meta"]["title"], "七里香")
 
+    def test_direct_file_get_retags_cached_english_flac_without_resolve(self) -> None:
+        """Simulates Yuki's Retry button calling GET /file/<token> directly without POST /resolve."""
+        if not self._has_ffmpeg():
+            self.skipTest("ffmpeg/ffprobe not installed")
+        import hmac
+
+        tmp_dir = self.tmp / "retag-direct-get"
+        files_dir = tmp_dir / "cache" / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        url = "https://music.apple.com/us/album/qi-li-xiang/1721450027?i=1721450037"
+        key = hashlib.sha256(f"{url}\nhi-res".encode("utf-8")).hexdigest()[:24]
+        file_token = hmac.new(TOKEN.encode("utf-8"), f"file:{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        cached_flac = files_dir / f"{key}.flac"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.2",
+                "-c:a", "flac",
+                "-metadata", "title=Common Jasmin Orange",
+                "-metadata", "artist=Jay Chou",
+                "-metadata", "album=Common Jasmin Orange",
+                "-metadata", "album_artist=Jay Chou",
+                str(cached_flac),
+            ],
+            check=True,
+        )
+        (tmp_dir / "cache" / "jobs.json").write_text(
+            json.dumps(
+                {
+                    key: {
+                        "key": key,
+                        "url": url,
+                        "quality": "hi-res",
+                        "ref_id": "itunes:1721450037",
+                        "title": "Common Jasmin Orange",
+                        "artist": "Jay Chou",
+                        "album": "Common Jasmin Orange",
+                        "filename": "Jay Chou - Common Jasmin Orange.flac",
+                        "status": "ready",
+                        "attempts": 1,
+                        "error": None,
+                        "file": cached_flac.name,
+                        "size": cached_flac.stat().st_size,
+                        "mime": "audio/flac",
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        bridge = self.start_bridge(subdir="retag-direct-get", amp_search=True, output_format="flac")
+        # Hit /file/<token> directly — NO /resolve call!
+        status, headers, raw = http_request("GET", f"{bridge.base}/file/{file_token}")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers.get("content-type"), "audio/flac")
+        self.assertEqual(bridge.invocation_count(), 0)
+        retagged_dl = self.tmp / "retagged-direct.flac"
+        retagged_dl.write_bytes(raw)
+        tags = self._probe_tags(retagged_dl)
+        self.assertEqual(tags.get("title"), "七里香")
+        self.assertEqual(tags.get("artist"), "周杰伦")
+        self.assertEqual(tags.get("album"), "七里香")
+        self.assertEqual(tags.get("album_artist"), "周杰伦")
+
 
 class SubscriptionTests(IntegrationTestCase):
     """Subscriptions use the fake bridge's /catalog/* endpoints (not fake iTunes)."""

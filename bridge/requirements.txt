@@ -1,0 +1,5 @@
+# bridge.py 本身只用 Python 3.10+ 标准库。
+# Hiro 及其依赖由镜像在构建时从上游安装（见 Dockerfile）：
+#   git+https://github.com/SyngUp/Hiro.git@66683851702b6b3660b2b15ea63a2a1fa48b213a
+# 若在宿主机直接运行 bridge.py，请先单独安装 Hiro：
+#   python3.11 -m pip install "git+https://github.com/SyngUp/Hiro.git@66683851702b6b3660b2b15ea63a2a1fa48b213a"

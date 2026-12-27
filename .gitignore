@@ -1,0 +1,14 @@
+# Local NAS deployment notes & secrets (never publish)
+DEPLOYED-NAS.md
+bridge/docker-compose.yml
+bridge/hiro-data/
+.env
+*.env
+
+# Build artifacts & caches
+build/
+dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

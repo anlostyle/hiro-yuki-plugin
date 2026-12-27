@@ -1,0 +1,28 @@
+# 示例：把 Hiro Bridge 跑在 Yuki 可访问的局域网主机上（NAS / 小主机 / 开发机均可）。
+# 1) 复制为 docker-compose.yml  2) 改 token 与 HIRO_PUBLIC_BASE_URL  3) docker compose up -d --build
+services:
+  hiro-bridge:
+    build: .
+    image: hiro-bridge:0.1.0
+    container_name: hiro-bridge
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      # 至少 24 个随机字符；同时填到 Yuki 插件的 bridge_token 配置
+      HIRO_BRIDGE_TOKEN: "change-me-to-a-long-random-token"
+      # Yuki 容器访问 Bridge 时使用的地址（必须写成 Yuki 容器能访问到的 IP 或域名）
+      HIRO_PUBLIC_BASE_URL: "http://192.168.1.100:8765"
+      # 默认 auto：自动读取 Hiro 登录会话的账号商店区域（US/TW/HK…）；也可显式填两位国家码覆盖
+      HIRO_SEARCH_COUNTRY: "auto"
+      HIRO_SEARCH_LANG: ""
+      # 默认音质：alac / hi-res / aac / atmos / ac3
+      HIRO_QUALITY: "hi-res"
+      # 8 个并发任务，配合 Yuki 单次音频请求 20 秒硬超时；缓存 20GB / 7 天
+      HIRO_WORKERS: "8"
+      HIRO_CACHE_MAX_GB: "20"
+      HIRO_CACHE_TTL_HOURS: "168"
+      # 如需透传额外 Hiro 参数，例如关闭随机封面/歌词抓取：
+      # HIRO_EXTRA_ARGS: "--no-artwork --no-lyrics"
+    volumes:
+      - ./hiro-data:/data

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yuki Hiro · Apple Music 音源</title>
+  <link rel="stylesheet" href="/assets/ui-kit.css" />
+  <style>
+    html, body { background: transparent; overflow-x: clip; }
+    body { padding: 16px var(--yk-page-px, 24px) 32px; }
+    .wrap { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+    .wrap > *, .yk-card { min-width: 0; max-width: 100%; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--yk-divider, rgba(250,249,245,.09)); }
+    h1 { margin: 0 0 4px; font-size: 20px; font-weight: 650; }
+    h2 { margin: 0; }
+    .sub { color: var(--yk-muted, #a1a098); font-size: 13px; margin: 0; overflow-wrap: anywhere; }
+    .msg { font-size: 12.5px; min-height: 18px; color: var(--yk-muted, #a1a098); overflow-wrap: anywhere; }
+    .msg.ok { color: var(--yk-success, #6fc9a0); }
+    .msg.warn { color: var(--yk-warn, #e0a94c); }
+    .msg.err { color: var(--yk-danger, #e7655b); }
+    .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .kv-item { border: 1px solid var(--yk-divider, rgba(250,249,245,.09)); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+    .kv-label { font-size: 12px; color: var(--yk-muted, #a1a098); }
+    .kv-value { font-size: 14px; font-weight: 600; margin-top: 4px; overflow-wrap: anywhere; }
+    ol, ul { margin: 0; padding-left: 20px; line-height: 1.85; font-size: 13px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .lead { font-size: 13px; line-height: 1.75; margin: 0; }
+    .empty { color: var(--yk-muted, #a1a098); font-size: 13px; }
+    .subs-list { display: flex; flex-direction: column; gap: 6px; }
+    .subs-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--yk-divider, rgba(250,249,245,.09)); border-radius: 10px; font-size: 13px; }
+    .subs-row .grow { flex: 1; min-width: 150px; overflow-wrap: anywhere; }
+    .subs-row .muted { color: var(--yk-muted, #a1a098); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <div>
+        <h1>Hiro · Apple Music 音源</h1>
+        <p class="sub">为 Yuki 发现页接入 Apple Music：搜索与公开片段试听开箱可用；完整导入由独立运行的 Hiro Bridge 使用你自己的 Apple Music 订阅账号下载、解密并回传音频。</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span class="yk-badge" id="statusBadge">Bridge 状态检测中…</span>
+        <button class="yk-btn yk-btn-secondary yk-btn-sm" id="refreshBtn" type="button">重新检测</button>
+      </div>
+    </header>
+
+    <div class="msg" id="msg" role="status" aria-live="polite"></div>
+
+    <section class="yk-card">
+      <div class="yk-card-head"><h2 class="yk-card-title">Bridge 状态</h2></div>
+      <div class="kv" id="kvBox"><div class="empty">正在连接 Hiro Bridge…</div></div>
+    </section>
+
+    <section class="yk-card">
+      <div class="yk-card-head"><h2 class="yk-card-title">使用步骤</h2></div>
+      <ol>
+        <li>在可以运行 Docker 的机器上启动 <code>hiro-bridge</code>（见项目内 <code>bridge/docker-compose.example.yml</code>）；首次使用在容器里执行 <code>hiro device new --username &lt;Apple ID 邮箱&gt;</code> 与 <code>hiro login --email &lt;Apple ID 邮箱&gt;</code>，按提示输入密码和双重认证验证码。</li>
+        <li>在 Yuki「插件中心 → 已安装」找到本插件并打开「配置」，填写 <b>Hiro Bridge 地址</b>（例如 <code>http://192.168.1.100:8765</code>，Yuki 容器需能访问）与 <b>Bridge 访问令牌</b>（与 Bridge 的 <code>HIRO_BRIDGE_TOKEN</code> 一致）。</li>
+        <li>如 Yuki 部署在 Docker 中且 Bridge 位于局域网/本机地址，需要给 Yuki 容器设置 <code>YUKI_ALLOW_PRIVATE_OUTBOUND=true</code>，让下载器允许从私有地址的 Bridge 取回音频文件。</li>
+        <li>启用本插件后，进入 Yuki「发现」，在音源下拉框选择 <b>Hiro · Apple Music 音源</b>，搜索曲目后点击试听（Apple 公开 30 秒片段，不消耗登录会话）。</li>
+        <li>点击「下载入库」：Yuki 会把解析请求交给本插件 → Bridge 调 Hiro 解密 → Yuki 从 Bridge 的文件地址下载音频并交由 Core 完成入库、打标与去重。</li>
+      </ol>
+    </section>
+
+    <section class="yk-card" id="subsCard">
+      <div class="yk-card-head">
+        <h2 class="yk-card-title">歌手订阅</h2>
+        <span class="yk-badge" id="subsBadge">未加载</span>
+      </div>
+      <p class="lead">订阅歌手后，插件会定期列出其美区正专 + 单曲（自动跳过 Live / 演唱会 / 伴奏 / 卡拉OK / Demo），你可以一键把未入库的曲目提交给 Yuki 下载入库。</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;">
+        <input class="yk-input" id="subsQuery" type="text" placeholder="搜索歌手，例如 周杰伦" style="flex:1;min-width:180px;" />
+        <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsSearchBtn" type="button">搜索歌手</button>
+      </div>
+      <div id="subsSearchResults" class="subs-list"></div>
+      <div id="subsList" class="subs-list"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+        <input class="yk-input" id="subsArtistId" type="text" placeholder="也可直接填写 Apple 艺人 ID" style="flex:1;min-width:160px;" />
+        <input class="yk-input" id="subsArtistName" type="text" placeholder="歌手名称（可选）" style="flex:1;min-width:140px;" />
+        <label style="font-size:12.5px;display:flex;gap:4px;align-items:center;"><input type="checkbox" id="subsSingles" checked /> 含单曲</label>
+        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsAddBtn" type="button">订阅</button>
+      </div>
+      <div class="msg" id="subsMsg" role="status"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
+        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsImportBtn" type="button">提交待下载曲目</button>
+        <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsRefreshBtn" type="button">刷新列表</button>
+        <span class="msg" id="subsProgress" style="margin:0;"></span>
+      </div>
+    </section>
+
+    <section class="yk-card">
+      <div class="yk-card-head"><h2 class="yk-card-title">说明</h2></div>
+      <p class="lead">本插件只保存 Bridge 地址与访问令牌，不保存 Apple ID 密码、cookie 或会话；登录状态保存在 Bridge 容器的 <code>HIRO_STATE_DIR</code> 中。试听使用 Apple 公开提供的预览片段；完整音频的下载、解密与本地保存仅在你自己合法订阅账号的授权范围内进行。首次加载较慢时，文件 URL 会等待 Hiro 完成解密后再开始传输。</p>
+    </section>
+  </main>
+
+  <script src="/assets/ui-kit.js"></script>
+  <script src="./app.js?v=0.4.2"></script>
+</body>
+</html>

@@ -1,0 +1,114 @@
+{
+  "api_version": 1,
+  "id": "hiro-apple-music",
+  "name": "Hiro · Apple Music 音源",
+  "version": "0.4.2",
+  "min_yuki_version": "0.14.0",
+  "description": "通过 Hiro Bridge 将 Apple Music 搜索、公开片段试听与账号授权下载/解密接入 Yuki 发现页。完整导入由 Hiro 在独立 Bridge 中完成并回传音频；Yuki 插件进程本身不持有 Apple 凭据，也不直接写曲库文件。",
+  "runtime": "command",
+  "entrypoint": "main.py",
+  "capabilities": [
+    "source",
+    "ui",
+    "schedule"
+  ],
+  "supported_actions": [
+    "source.search",
+    "source.resolve",
+    "source.health",
+    "schedule.tick",
+    "subscriptions.list",
+    "subscriptions.search_artists",
+    "subscriptions.add",
+    "subscriptions.remove",
+    "subscriptions.toggle",
+    "subscriptions.sync_now",
+    "subscriptions.albums",
+    "subscriptions.tracks",
+    "subscriptions.mark"
+  ],
+  "requested_scopes": [
+    "library:read",
+    "jobs:create",
+    "intents:propose",
+    "sources:resolve"
+  ],
+  "auto_grant_scopes": true,
+  "schedule": {
+    "default_interval_secs": 600,
+    "min_interval_secs": 300,
+    "allow_manual_trigger": true
+  },
+  "ui": {
+    "dir": "web",
+    "entry": "index.html",
+    "title": "Hiro Apple Music"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "bridge_url": {
+        "type": "string",
+        "title": "Hiro Bridge 地址",
+        "description": "Yuki 容器可以访问的 Bridge 基址，例如 http://192.168.1.100:8765（不要以 / 结尾）",
+        "default": "http://192.168.1.100:8765"
+      },
+      "bridge_token": {
+        "type": "string",
+        "title": "Hiro Bridge 访问令牌",
+        "description": "与 Bridge 容器中的 HIRO_BRIDGE_TOKEN 完全一致；仅保存在 Yuki 隔离配置中，不会回显或写入日志",
+        "secret": true,
+        "writeOnly": true,
+        "format": "password"
+      },
+      "search_country": {
+        "type": "string",
+        "title": "iTunes 搜索商店（auto 或两位国家码）",
+        "description": "推荐 auto：Bridge 自动读取 Hiro 登录会话中的账号商店区域（例如美区账号自动 US）。也可以显式填写 US / TW / HK 等覆盖；搜索结果的可播性取决于该区域曲库",
+        "default": "auto"
+      },
+      "default_quality": {
+        "type": "string",
+        "title": "默认音质（Yuki 未指定时）",
+        "description": "可选 alac（无损）、hi-res（Hi-Res 无损）、atmos（Dolby Atmos）、ac3 或 aac（有损）",
+        "default": "hi-res"
+      },
+      "timeout_secs": {
+        "type": "number",
+        "title": "Bridge 请求超时（秒，3–60）",
+        "description": "仅用于搜索与 resolve 请求；实际音频下载由 Yuki 从 Bridge 文件地址读取",
+        "minimum": 3,
+        "maximum": 60,
+        "default": 20
+      },
+      "subscriptions_enabled": {
+        "type": "boolean",
+        "title": "启用歌手订阅后台同步",
+        "description": "开启后，定时任务会为已订阅歌手发现新专辑，并分批预下载 FLAC 后提交 Yuki 入库",
+        "default": true
+      },
+      "subscription_max_tracks_per_tick": {
+        "type": "integer",
+        "title": "每次定时任务处理曲目数（1–20）",
+        "description": "每次 schedule.tick 最多提交的曲目数，避免一次给 Yuki 和 Hiro 造成过大压力",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 8
+      },
+      "subscription_quality_floor": {
+        "type": "string",
+        "title": "订阅下载无损底线",
+        "description": "可选 flac / lossless / hires / any；默认 flac。Bridge 输出 FLAC，flac 底线可接受；仅当曲目有 Hi-Res 变体时取 Hi-Res",
+        "default": "flac"
+      },
+      "subscription_refresh_hours": {
+        "type": "number",
+        "title": "订阅歌手专辑刷新间隔（小时）",
+        "description": "每隔多少小时重新检查一次已订阅歌手是否有新专辑/新曲目",
+        "minimum": 1,
+        "maximum": 168,
+        "default": 6
+      }
+    }
+  }
+}

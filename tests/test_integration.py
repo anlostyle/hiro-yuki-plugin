@@ -938,6 +938,7 @@ class SubscriptionTests(IntegrationTestCase):
             {"album_id": "a1", "name": "叶惠美", "is_single": False, "is_compilation": False, "release_date": "2003-07-31"},
             {"album_id": "a2", "name": "2004无与伦比演唱会 (Live)", "is_single": False, "is_compilation": False, "release_date": "2004-11-01"},
             {"album_id": "a3", "name": "说好不哭 - Single", "is_single": True, "is_compilation": False, "release_date": "2019-09-16"},
+            {"album_id": "a4", "name": "不能说的秘密电影原声带", "is_single": False, "is_compilation": False, "release_date": "2007-08-13"},
         ]
         tracks = {
             "a1": [
@@ -948,9 +949,14 @@ class SubscriptionTests(IntegrationTestCase):
                 {"ref_id": "itunes:7", "track_id": "7", "title": "断了的弦 (卡拉OK)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 290000, "track_no": 7, "disc_no": 1, "isrc": "X7"},
                 {"ref_id": "itunes:8", "track_id": "8", "title": "晴天 (Piano Version)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 260000, "track_no": 8, "disc_no": 1, "isrc": "X8"},
                 {"ref_id": "itunes:10", "track_id": "10", "title": "夜曲 (纯音乐)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 226000, "track_no": 9, "disc_no": 1, "isrc": "X10"},
+                {"ref_id": "itunes:11", "track_id": "11", "title": "Guest Interlude", "artist": "เทิดศักดิ์ จันทร์ปาน", "album": "叶惠美", "duration_ms": 120000, "track_no": 10, "disc_no": 1, "isrc": "X11"},
             ],
             "a2": [{"ref_id": "itunes:9", "track_id": "9", "title": "以父之名 (Live)", "artist": "周杰伦", "album": "2004无与伦比演唱会 (Live)", "isrc": "X9"}],
-            "a3": [{"ref_id": "itunes:4", "track_id": "4", "title": "说好不哭", "artist": "周杰伦", "album": "说好不哭 - Single", "duration_ms": 337000, "track_no": 1, "disc_no": 1, "isrc": "X4"}],
+            "a3": [{"ref_id": "itunes:4", "track_id": "4", "title": "说好不哭", "artist": "周杰伦 & 阿信", "album": "说好不哭 - Single", "duration_ms": 337000, "track_no": 1, "disc_no": 1, "isrc": "X4"}],
+            "a4": [
+                {"ref_id": "itunes:41", "track_id": "41", "title": "Opening", "artist": "เทิดศักดิ์ จันทร์ปาน", "album": "不能说的秘密电影原声带", "duration_ms": 152000, "track_no": 1, "disc_no": 1, "isrc": "X41"},
+                {"ref_id": "itunes:42", "track_id": "42", "title": "脚踏车", "artist": "周杰伦 & เทิดศักดิ์ จันทร์ปาน", "album": "不能说的秘密电影原声带", "duration_ms": 135000, "track_no": 2, "disc_no": 1, "isrc": "X42"},
+            ],
         }
 
         class Handler(BaseHTTPRequestHandler):
@@ -1081,16 +1087,21 @@ class SubscriptionTests(IntegrationTestCase):
             )
             conn.execute(
                 "INSERT INTO tracks (ref_id, artist_id, track_id, title, artist, album, album_id, state, added_at, updated_at)"
-                " VALUES ('itunes:998', '300117743', '998', 'Kalashnikov', 'Test', 'Album', 'a1', 'pending', 1, 1)"
+                " VALUES ('itunes:998', '300117743', '998', 'Kalashnikov', '周杰伦', 'Ghost Stories', 'a1', 'pending', 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO tracks (ref_id, artist_id, track_id, title, artist, album, album_id, state, added_at, updated_at)"
+                " VALUES ('itunes:997', '300117743', '997', 'Opening', 'เทิดศักดิ์ จันทร์ปาน', '不能说的秘密电影原声带', 'a4', 'pending', 1, 1)"
             )
         conn.close()
         tracks = self._call(base, data_dir, "subscriptions.tracks", {"state": "pending"})
         titles = [t["title"] for t in tracks["data"]["items"]]
         self.assertNotIn("轨迹 (Kala)", titles)
-        self.assertIn("Kalashnikov", titles)
+        self.assertNotIn("Opening", titles)
+        self.assertIn("Kalashnikov", titles)  # 'Ghost' must not trigger OST regex; 'Kalashnikov' must not trigger Kala regex
         listed = self._call(base, data_dir, "subscriptions.list")
         self.assertEqual(listed["data"]["items"][0]["pending"], 3)  # 以父之名, 晴天, Kalashnikov
-        self.assertEqual(listed["data"]["items"][0]["skipped"], 1)  # 轨迹 (Kala)
+        self.assertEqual(listed["data"]["items"][0]["skipped"], 2)  # 轨迹 (Kala) + Opening (OST/non-artist)
         self.assertEqual(listed["data"]["items"][0]["total"], 3)  # excludes skipped
 
         # Pending rows must be ordered ahead of failed rows so auto-batch never loops on failures.
@@ -1098,6 +1109,24 @@ class SubscriptionTests(IntegrationTestCase):
         ordered = self._call(base, data_dir, "subscriptions.tracks", {"state": "pending"})
         self.assertEqual(ordered["data"]["items"][-1]["ref_id"], "itunes:5")
         self.assertEqual(ordered["data"]["items"][-1]["state"], "failed")
+
+    def test_subscription_optional_include_soundtrack_still_filters_other_artist(self) -> None:
+        base = self._fake_bridge()
+        data_dir = self.tmp / "subs-data-ost"
+        out = self._call(
+            base,
+            data_dir,
+            "subscriptions.add",
+            {"artist_id": "300117743", "name": "周杰伦", "include_singles": False, "skip_soundtracks": False, "artist_match_only": True},
+        )
+        self.assertTrue(out["ok"], out)
+        tracks = self._call(base, data_dir, "subscriptions.tracks", {"state": "pending"})
+        titles = [t["title"] for t in tracks["data"]["items"]]
+        # Keeps 脚踏车 (周杰伦 & เทิดศักดิ์ จันทร์ปาน) because skip_soundtracks=False and artist matches 周杰伦,
+        # but still drops Opening and Guest Interlude (non-Jay-Chou artist).
+        self.assertIn("脚踏车", titles)
+        self.assertNotIn("Opening", titles)
+        self.assertNotIn("Guest Interlude", titles)
 
 
 if __name__ == "__main__":

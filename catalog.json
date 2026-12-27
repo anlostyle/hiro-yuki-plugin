@@ -4,7 +4,7 @@
     {
       "id": "hiro-apple-music",
       "name": "Hiro · Apple Music 音源",
-      "version": "0.4.4",
+      "version": "0.4.5",
       "description": "通过 Hiro Bridge 将 Apple Music 搜索、公开片段试听与账号授权下载/解密接入 Yuki 发现页。完整导入由 Hiro 在独立 Bridge 中完成并回传音频；Yuki 插件进程本身不持有 Apple 凭据，也不直接写曲库文件。",
       "capabilities": [
         "source",
@@ -13,16 +13,16 @@
       ],
       "downloads": {
         "linux-amd64": {
-          "url": "https://github.com/anlostyle/hiro-yuki-plugin/releases/download/v0.4.4/hiro-apple-music-0.4.4.tar.gz",
-          "sha256": "477ebbc08380e268bd9d6c03c0f0d3f56939d59832916d92e0de5ebc9c75dbcc",
-          "file": "hiro-apple-music-0.4.4.tar.gz",
-          "size": 21069
+          "url": "https://github.com/anlostyle/hiro-yuki-plugin/releases/download/v0.4.5/hiro-apple-music-0.4.5.tar.gz",
+          "sha256": "6f628c6a11b8e51afccecb21cc685597bb915ec2308865ce0442d9d9e83ca78e",
+          "file": "hiro-apple-music-0.4.5.tar.gz",
+          "size": 22260
         },
         "linux-arm64": {
-          "url": "https://github.com/anlostyle/hiro-yuki-plugin/releases/download/v0.4.4/hiro-apple-music-0.4.4.tar.gz",
-          "sha256": "477ebbc08380e268bd9d6c03c0f0d3f56939d59832916d92e0de5ebc9c75dbcc",
-          "file": "hiro-apple-music-0.4.4.tar.gz",
-          "size": 21069
+          "url": "https://github.com/anlostyle/hiro-yuki-plugin/releases/download/v0.4.5/hiro-apple-music-0.4.5.tar.gz",
+          "sha256": "6f628c6a11b8e51afccecb21cc685597bb915ec2308865ce0442d9d9e83ca78e",
+          "file": "hiro-apple-music-0.4.5.tar.gz",
+          "size": 22260
         }
       },
       "homepage": "https://github.com/anlostyle/hiro-yuki-plugin"

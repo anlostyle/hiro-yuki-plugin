@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "hiro-apple-music"
-PLUGIN_VERSION = "0.4.4"
+PLUGIN_VERSION = "0.4.5"
 MAX_STDIN_BYTES = 2 * 1024 * 1024
 MAX_BRIDGE_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_COUNTRY = "auto"
@@ -52,6 +52,24 @@ NON_STUDIO_WORDS = (
 )
 KALA_RE = re.compile(r"(?<![a-z])kala(?![a-z])")
 REMIX_WORDS = ("remix", "dj版", "dj 版")
+SOUNDTRACK_WORDS = (
+    "原声带",
+    "原聲帶",
+    "电影原声",
+    "電影原聲",
+    "影视原声",
+    "影視原聲",
+    "电视原声",
+    "電視原聲",
+    "配乐",
+    "配樂",
+    "soundtrack",
+    "original motion picture",
+    "original score",
+    "motion picture",
+)
+OST_RE = re.compile(r"(?<![a-z])ost(?![a-z])")
+ARTIST_NORM_RE = re.compile(r"[\s·•・\-\u3000()（）\[\]【】'\"`]+")
 SUBSCRIPTION_PAGE_LIMIT = 1000
 SYNC_DEFAULT_BATCH_ALBUMS = 15
 SYNC_MAX_WORKERS = 6
@@ -269,8 +287,17 @@ def _db() -> sqlite3.Connection:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS subs ("
         " artist_id TEXT PRIMARY KEY, name TEXT, country TEXT, include_singles INTEGER DEFAULT 1,"
+        " skip_soundtracks INTEGER DEFAULT 1, artist_match_only INTEGER DEFAULT 1,"
         " enabled INTEGER DEFAULT 1, created_at INTEGER, last_sync_at INTEGER, last_error TEXT)"
     )
+    for col_sql in (
+        "ALTER TABLE subs ADD COLUMN skip_soundtracks INTEGER DEFAULT 1",
+        "ALTER TABLE subs ADD COLUMN artist_match_only INTEGER DEFAULT 1",
+    ):
+        try:
+            conn.execute(col_sql)
+        except sqlite3.OperationalError:
+            pass
     conn.execute(
         "CREATE TABLE IF NOT EXISTS tracks ("
         " ref_id TEXT PRIMARY KEY, artist_id TEXT, track_id TEXT, title TEXT, artist TEXT,"
@@ -298,18 +325,56 @@ def _is_non_studio(text: str) -> bool:
     return _has_any(low, LIVE_WORDS) or _has_any(low, NON_STUDIO_WORDS) or bool(KALA_RE.search(low))
 
 
+def _is_soundtrack(text: str) -> bool:
+    low = (text or "").lower()
+    return _has_any(low, SOUNDTRACK_WORDS) or bool(OST_RE.search(low))
+
+
+def _norm_artist_token(text: str) -> str:
+    return ARTIST_NORM_RE.sub("", str(text or "").strip().lower())
+
+
+def _artist_matches(sub_name: str, track_artist: str) -> bool:
+    target = _norm_artist_token(sub_name)
+    # If subscription has no textual artist name (e.g. raw numeric ID), do not filter out tracks.
+    if not target or target.isdigit():
+        return True
+    actual = _norm_artist_token(track_artist)
+    if not actual:
+        return False
+    return target in actual or actual in target
+
+
 def _prune_non_studio_pending(conn: sqlite3.Connection, artist_id: str | None = None) -> int:
-    sql = "SELECT ref_id, title, album FROM tracks WHERE state IN ('pending','failed')"
+    sub_rows = conn.execute(
+        "SELECT artist_id, name, skip_soundtracks, artist_match_only FROM subs"
+    ).fetchall()
+    sub_map = {
+        str(r["artist_id"]): (
+            str(r["name"] or ""),
+            bool(1 if r["skip_soundtracks"] is None else r["skip_soundtracks"]),
+            bool(1 if r["artist_match_only"] is None else r["artist_match_only"]),
+        )
+        for r in sub_rows
+    }
+    sql = "SELECT ref_id, artist_id, title, artist, album FROM tracks WHERE state IN ('pending','failed')"
     args: list[Any] = []
     if artist_id:
         sql += " AND artist_id=?"
         args.append(artist_id)
     rows = conn.execute(sql, args).fetchall()
-    to_skip = [
-        str(r["ref_id"])
-        for r in rows
-        if _is_non_studio(r["title"]) or _is_non_studio(r["album"]) or _has_any(r["title"], REMIX_WORDS)
-    ]
+    to_skip: list[str] = []
+    for r in rows:
+        sub_name, skip_ost, match_artist = sub_map.get(str(r["artist_id"]), ("", True, True))
+        if _is_non_studio(r["title"]) or _is_non_studio(r["album"]) or _has_any(r["title"], REMIX_WORDS):
+            to_skip.append(str(r["ref_id"]))
+            continue
+        if skip_ost and (_is_soundtrack(r["album"]) or _is_soundtrack(r["title"])):
+            to_skip.append(str(r["ref_id"]))
+            continue
+        if match_artist and sub_name and not _artist_matches(sub_name, r["artist"]):
+            to_skip.append(str(r["ref_id"]))
+            continue
     if not to_skip:
         return 0
     now = int(time.time())
@@ -365,13 +430,20 @@ def _bridge_catalog_tracks(plugin_cfg: Config, album_id: str, timeout_secs: floa
     return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 
-def _filter_studio_albums(albums: list[dict[str, Any]], include_singles: bool) -> list[dict[str, Any]]:
+def _filter_studio_albums(
+    albums: list[dict[str, Any]],
+    include_singles: bool,
+    *,
+    skip_soundtracks: bool = True,
+) -> list[dict[str, Any]]:
     kept: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for album in albums:
         album_id = str(album.get("album_id") or "").strip()
         name = clean_text(album.get("name"), 300)
         if not album_id or album_id in seen_ids or not name or _is_non_studio(name):
+            continue
+        if skip_soundtracks and _is_soundtrack(name):
             continue
         if album.get("is_compilation"):
             continue
@@ -388,6 +460,9 @@ def _sync_artist(
     artist_id: str,
     include_singles: bool,
     *,
+    artist_name: str = "",
+    skip_soundtracks: bool = True,
+    artist_match_only: bool = True,
     batch_albums: int = SYNC_DEFAULT_BATCH_ALBUMS,
     time_budget_secs: float = SYNC_TIME_BUDGET_SECS,
     force: bool = False,
@@ -395,7 +470,7 @@ def _sync_artist(
     started = time.monotonic()
     now = int(time.time())
     albums = _bridge_catalog_albums(plugin_cfg, artist_id)
-    kept_albums = _filter_studio_albums(albums, include_singles)
+    kept_albums = _filter_studio_albums(albums, include_singles, skip_soundtracks=skip_soundtracks)
     total_albums = len(kept_albums)
 
     if force:
@@ -455,13 +530,17 @@ def _sync_artist(
                 title = clean_text(track.get("title"), 300)
                 if not title or _is_non_studio(title) or _has_any(title, REMIX_WORDS):
                     continue
+                if skip_soundtracks and _is_soundtrack(title):
+                    continue
+                c_artist = clean_text(track.get("artist"), 200)
+                if artist_match_only and artist_name and not _artist_matches(artist_name, c_artist):
+                    continue
                 ref_id = str(track.get("ref_id") or "").strip()
                 if not ref_id:
                     continue
                 isrc = clean_text(track.get("isrc"), 32)
                 album_name = clean_text(track.get("album") or album.get("name"), 300)
                 title_key = title.lower() + "|" + clean_text(album.get("name"), 300).lower()
-                c_artist = clean_text(track.get("artist"), 200)
                 c_release = clean_text(track.get("release_date") or album.get("release_date"), 10)
                 c_single = 1 if album.get("is_single") else 0
                 c_dur = clamp_int(track.get("duration_ms"), 0, 0, 86_400_000)
@@ -583,6 +662,8 @@ def _list_subscriptions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "name": sub["name"],
                 "country": sub["country"],
                 "include_singles": bool(sub["include_singles"]),
+                "skip_soundtracks": bool(1 if sub["skip_soundtracks"] is None else sub["skip_soundtracks"]),
+                "artist_match_only": bool(1 if sub["artist_match_only"] is None else sub["artist_match_only"]),
                 "enabled": bool(sub["enabled"]),
                 "created_at": sub["created_at"],
                 "last_sync_at": sub["last_sync_at"],
@@ -646,6 +727,10 @@ def handle_subscriptions(plugin_cfg: Config, action: str, payload: dict[str, Any
             name = clean_text(payload.get("name"), 200)
             include_singles = payload.get("include_singles")
             include_singles = True if include_singles is None else bool(include_singles)
+            skip_soundtracks = payload.get("skip_soundtracks")
+            skip_soundtracks = True if skip_soundtracks is None else bool(skip_soundtracks)
+            artist_match_only = payload.get("artist_match_only")
+            artist_match_only = True if artist_match_only is None else bool(artist_match_only)
             existing = conn.execute("SELECT * FROM subs WHERE artist_id=?", (aid,)).fetchone()
             now = int(time.time())
             if not name:
@@ -655,17 +740,41 @@ def handle_subscriptions(plugin_cfg: Config, action: str, payload: dict[str, Any
             with conn:
                 if existing:
                     conn.execute(
-                        "UPDATE subs SET name=?, include_singles=?, enabled=1 WHERE artist_id=?",
-                        (name, 1 if include_singles else 0, aid),
+                        "UPDATE subs SET name=?, include_singles=?, skip_soundtracks=?, artist_match_only=?, enabled=1"
+                        " WHERE artist_id=?",
+                        (
+                            name,
+                            1 if include_singles else 0,
+                            1 if skip_soundtracks else 0,
+                            1 if artist_match_only else 0,
+                            aid,
+                        ),
                     )
                 else:
                     conn.execute(
-                        "INSERT INTO subs (artist_id, name, country, include_singles, enabled, created_at)"
-                        " VALUES (?,?,?,?,1,?)",
-                        (aid, name, plugin_cfg.search_country, 1 if include_singles else 0, now),
+                        "INSERT INTO subs (artist_id, name, country, include_singles, skip_soundtracks, artist_match_only,"
+                        " enabled, created_at) VALUES (?,?,?,?,?,?,1,?)",
+                        (
+                            aid,
+                            name,
+                            plugin_cfg.search_country,
+                            1 if include_singles else 0,
+                            1 if skip_soundtracks else 0,
+                            1 if artist_match_only else 0,
+                            now,
+                        ),
                     )
             batch_albums = clamp_int(payload.get("batch_albums"), SYNC_DEFAULT_BATCH_ALBUMS, 1, 40)
-            result = _sync_artist(conn, plugin_cfg, aid, include_singles, batch_albums=batch_albums)
+            result = _sync_artist(
+                conn,
+                plugin_cfg,
+                aid,
+                include_singles,
+                artist_name=name,
+                skip_soundtracks=skip_soundtracks,
+                artist_match_only=artist_match_only,
+                batch_albums=batch_albums,
+            )
             result["name"] = name
             return ok(result)
 
@@ -693,8 +802,20 @@ def handle_subscriptions(plugin_cfg: Config, action: str, payload: dict[str, Any
                 raise PluginError("not_found", "未找到该歌手订阅")
             batch_albums = clamp_int(payload.get("batch_albums"), SYNC_DEFAULT_BATCH_ALBUMS, 1, 40)
             force = bool(payload.get("force"))
-            result = _sync_artist(conn, plugin_cfg, aid, bool(sub[3]), batch_albums=batch_albums, force=force)
-            result["name"] = sub[1]
+            skip_ost = bool(1 if sub["skip_soundtracks"] is None else sub["skip_soundtracks"])
+            match_artist = bool(1 if sub["artist_match_only"] is None else sub["artist_match_only"])
+            result = _sync_artist(
+                conn,
+                plugin_cfg,
+                aid,
+                bool(sub["include_singles"]),
+                artist_name=str(sub["name"] or ""),
+                skip_soundtracks=skip_ost,
+                artist_match_only=match_artist,
+                batch_albums=batch_albums,
+                force=force,
+            )
+            result["name"] = sub["name"]
             return ok(result)
 
         if action == "subscriptions.tracks":
@@ -724,7 +845,7 @@ def handle_subscriptions(plugin_cfg: Config, action: str, payload: dict[str, Any
             refresh_after = int(plugin_cfg.subscription_refresh_hours * 3600)
             now = int(time.time())
             due = conn.execute(
-                "SELECT artist_id, include_singles FROM subs WHERE enabled=1"
+                "SELECT artist_id, name, include_singles, skip_soundtracks, artist_match_only FROM subs WHERE enabled=1"
                 " AND (last_sync_at IS NULL OR last_sync_at <= ?) ORDER BY last_sync_at ASC LIMIT 3",
                 (now - refresh_after,),
             ).fetchall()
@@ -732,9 +853,20 @@ def handle_subscriptions(plugin_cfg: Config, action: str, payload: dict[str, Any
             new_tracks = 0
             errors: list[str] = []
             for row in due:
-                aid, include_singles = str(row[0]), bool(row[1])
+                aid = str(row["artist_id"])
+                include_singles = bool(row["include_singles"])
+                skip_ost = bool(1 if row["skip_soundtracks"] is None else row["skip_soundtracks"])
+                match_artist = bool(1 if row["artist_match_only"] is None else row["artist_match_only"])
                 try:
-                    result = _sync_artist(conn, plugin_cfg, aid, include_singles)
+                    result = _sync_artist(
+                        conn,
+                        plugin_cfg,
+                        aid,
+                        include_singles,
+                        artist_name=str(row["name"] or ""),
+                        skip_soundtracks=skip_ost,
+                        artist_match_only=match_artist,
+                    )
                     new_tracks += int(result.get("new_tracks") or 0)
                     checked += 1
                 except Exception as exc:  # noqa: BLE001

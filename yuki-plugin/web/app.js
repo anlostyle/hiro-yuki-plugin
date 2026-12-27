@@ -329,7 +329,9 @@
       var first = await callAction("subscriptions.add", {
         artist_id: aid,
         name: name || undefined,
-        include_singles: Boolean($("subsSingles").checked),
+        include_singles: Boolean($("subsSingles") ? $("subsSingles").checked : true),
+        skip_soundtracks: Boolean($("subsSkipOst") ? $("subsSkipOst").checked : true),
+        artist_match_only: Boolean($("subsArtistOnly") ? $("subsArtistOnly").checked : true),
         batch_albums: 15,
       }, "订阅失败");
       var label = first.name || name || aid;

@@ -68,7 +68,7 @@
         <h2 class="yk-card-title">歌手订阅</h2>
         <span class="yk-badge" id="subsBadge">未加载</span>
       </div>
-      <p class="lead">订阅歌手后，插件会定期列出其正专 + 单曲（自动跳过 Live / 演唱会 / 伴奏 / Kala / 卡拉OK / 纯音乐 / 钢琴版 / Demo），你可以分批将未入库的曲目提交给 Yuki 下载入库。</p>
+      <p class="lead">订阅歌手后，插件会定期列出其正专 + 单曲（默认跳过 Live / 演唱会 / 伴奏 / Kala / 卡拉OK / 纯音乐 / 钢琴版 / Demo / 电影原声带 OST 及非本歌手曲目），你可以一键连续自动分批提交给 Yuki 入库。</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;">
         <input class="yk-input" id="subsQuery" type="text" placeholder="搜索歌手，例如 周杰伦" style="flex:1;min-width:180px;" />
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsSearchBtn" type="button">搜索歌手</button>
@@ -79,6 +79,8 @@
         <input class="yk-input" id="subsArtistId" type="text" placeholder="也可直接填写 Apple 艺人 ID" style="flex:1;min-width:160px;" />
         <input class="yk-input" id="subsArtistName" type="text" placeholder="歌手名称（可选）" style="flex:1;min-width:140px;" />
         <label style="font-size:12.5px;display:flex;gap:4px;align-items:center;"><input type="checkbox" id="subsSingles" checked /> 含单曲</label>
+        <label style="font-size:12.5px;display:flex;gap:4px;align-items:center;"><input type="checkbox" id="subsSkipOst" checked /> 跳过原声带/OST</label>
+        <label style="font-size:12.5px;display:flex;gap:4px;align-items:center;"><input type="checkbox" id="subsArtistOnly" checked /> 仅含本歌手</label>
         <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsAddBtn" type="button">订阅</button>
       </div>
       <div class="msg" id="subsMsg" role="status"></div>
@@ -98,6 +100,6 @@
   </main>
 
   <script src="/assets/ui-kit.js"></script>
-  <script src="./app.js?v=0.4.4"></script>
+  <script src="./app.js?v=0.4.5"></script>
 </body>
 </html>

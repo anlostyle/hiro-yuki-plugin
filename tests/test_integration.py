@@ -187,6 +187,17 @@ class FakeItunes:
                         songs = []
                     self._send_json(200, {"results": {"songs": {"data": songs}}})
                     return
+                if parsed.path.startswith("/amp/v1/catalog/") and "/songs/" in parsed.path:
+                    if self.headers.get("Authorization") != "Bearer eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjk5OTk5OTk5OTl9.c2lnbmF0dXJl":
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    sid = parsed.path.rsplit("/songs/", 1)[-1].strip("/")
+                    matched = [s for s in parent.amp_songs if str(s.get("id")) == sid]
+                    if not matched:
+                        self._send_json(404, {"errors": [{"status": "404"}]})
+                        return
+                    self._send_json(200, {"data": matched})
+                    return
                 if parsed.path == "/search":
                     term = (qs.get("term", [""])[0] or "").lower()
                     limit = int(qs.get("limit", ["10"])[0])
@@ -253,7 +264,18 @@ class IntegrationTestCase(unittest.TestCase):
         self.itunes = FakeItunes()
         self.addCleanup(self.itunes.close)
 
-    def start_bridge(self, *, subdir: str = "bridge", max_attempts: int = 2, fail: bool = False, no_hires: bool = False, search_country: str = "US", amp_search: bool = False) -> BridgeHandle:
+    def start_bridge(
+        self,
+        *,
+        subdir: str = "bridge",
+        max_attempts: int = 2,
+        fail: bool = False,
+        no_hires: bool = False,
+        search_country: str = "US",
+        amp_search: bool = False,
+        output_format: str = "source",
+        fake_audio_file: Path | None = None,
+    ) -> BridgeHandle:
         tmp = self.tmp / subdir
         tmp.mkdir(parents=True, exist_ok=True)
         port = free_port()
@@ -282,7 +304,7 @@ class IntegrationTestCase(unittest.TestCase):
                 "HIRO_AMP_WEB_BASE": self.itunes.base + "/ampweb",
                 "HIRO_AMP_LANG": "zh-Hans-CN",
                 "HIRO_QUALITY": "alac",
-                "HIRO_OUTPUT_FORMAT": "source",
+                "HIRO_OUTPUT_FORMAT": output_format,
                 "HIRO_WORKERS": "1",
                 "HIRO_FILE_WAIT_SECS": "10",
                 "HIRO_JOB_TIMEOUT_SECS": "20",
@@ -297,6 +319,8 @@ class IntegrationTestCase(unittest.TestCase):
                 "PYTHONUNBUFFERED": "1",
             }
         )
+        if fake_audio_file is not None:
+            env["FAKE_HIRO_AUDIO_FILE"] = str(fake_audio_file)
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "bridge" / "bridge.py")],
             cwd=str(ROOT / "bridge"),
@@ -703,8 +727,139 @@ class SecurityAndFailureTests(IntegrationTestCase):
         self.assertEqual(bridge.invocation_count(), 1)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class FlacLocalizedTagTests(IntegrationTestCase):
+    """Verify ffmpeg writes Apple official localized tags on transcode and retags cached FLACs."""
+
+    @staticmethod
+    def _has_ffmpeg() -> bool:
+        import shutil
+        return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+    @staticmethod
+    def _probe_tags(path: Path) -> dict[str, str]:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        fmt = json.loads(proc.stdout).get("format") or {}
+        tags = fmt.get("tags") or {}
+        return {str(k).lower(): str(v) for k, v in tags.items()}
+
+    def test_flac_transcode_overwrites_us_english_tags_with_chinese(self) -> None:
+        if not self._has_ffmpeg():
+            self.skipTest("ffmpeg/ffprobe not installed")
+        src_m4a = self.tmp / "us-english.m4a"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.2",
+                "-c:a", "alac",
+                "-metadata", "title=Common Jasmin Orange",
+                "-metadata", "artist=Jay Chou",
+                "-metadata", "album=Common Jasmin Orange",
+                "-metadata", "album_artist=Jay Chou",
+                str(src_m4a),
+            ],
+            check=True,
+        )
+        bridge = self.start_bridge(
+            subdir="flac-tags",
+            amp_search=True,
+            output_format="flac",
+            fake_audio_file=src_m4a,
+        )
+        # Resolve directly by amp-api song ID without searching first (tests lookup_song too).
+        out = self.plugin_req(
+            bridge,
+            "source.resolve",
+            {"ref_id": "itunes:1721450037", "preferred_quality": "flac"},
+        )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["title"], "七里香")
+        self.assertEqual(out["data"]["artist"], "周杰伦")
+        status, headers, raw = http_request("GET", out["data"]["download_url"])
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers.get("content-type"), "audio/flac")
+        downloaded = self.tmp / "downloaded.flac"
+        downloaded.write_bytes(raw)
+        tags = self._probe_tags(downloaded)
+        self.assertEqual(tags.get("title"), "七里香")
+        self.assertEqual(tags.get("artist"), "周杰伦")
+        self.assertEqual(tags.get("album"), "七里香")
+        self.assertEqual(tags.get("album_artist"), "周杰伦")
+
+    def test_cached_english_flac_is_retagged_without_reinvoking_hiro(self) -> None:
+        if not self._has_ffmpeg():
+            self.skipTest("ffmpeg/ffprobe not installed")
+        tmp_dir = self.tmp / "retag-cache"
+        files_dir = tmp_dir / "cache" / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        url = "https://music.apple.com/us/album/qi-li-xiang/1721450027?i=1721450037"
+        key = hashlib.sha256(f"{url}\nhi-res".encode("utf-8")).hexdigest()[:24]
+        cached_flac = files_dir / f"{key}.flac"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.2",
+                "-c:a", "flac",
+                "-metadata", "title=Common Jasmin Orange",
+                "-metadata", "artist=Jay Chou",
+                "-metadata", "album=Common Jasmin Orange",
+                "-metadata", "album_artist=Jay Chou",
+                str(cached_flac),
+            ],
+            check=True,
+        )
+        # Pre-seed an old v0.1.0 ready job (no tagged_meta field).
+        (tmp_dir / "cache" / "jobs.json").write_text(
+            json.dumps(
+                {
+                    key: {
+                        "key": key,
+                        "url": url,
+                        "quality": "hi-res",
+                        "ref_id": "itunes:1721450037",
+                        "title": "Common Jasmin Orange",
+                        "artist": "Jay Chou",
+                        "album": "Common Jasmin Orange",
+                        "filename": "Jay Chou - Common Jasmin Orange.flac",
+                        "status": "ready",
+                        "attempts": 1,
+                        "error": None,
+                        "file": cached_flac.name,
+                        "size": cached_flac.stat().st_size,
+                        "mime": "audio/flac",
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        bridge = self.start_bridge(subdir="retag-cache", amp_search=True, output_format="flac")
+        out = self.plugin_req(
+            bridge,
+            "source.resolve",
+            {"ref_id": "itunes:1721450037", "preferred_quality": "flac"},
+        )
+        self.assertTrue(out["ok"], out)
+        status, headers, raw = http_request("GET", out["data"]["download_url"])
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers.get("content-type"), "audio/flac")
+        # Hiro must NOT be invoked because the cached FLAC was retagged in place via -c:a copy.
+        self.assertEqual(bridge.invocation_count(), 0)
+        retagged_dl = self.tmp / "retagged.flac"
+        retagged_dl.write_bytes(raw)
+        tags = self._probe_tags(retagged_dl)
+        self.assertEqual(tags.get("title"), "七里香")
+        self.assertEqual(tags.get("artist"), "周杰伦")
+        self.assertEqual(tags.get("album"), "七里香")
+        self.assertEqual(tags.get("album_artist"), "周杰伦")
+        saved = json.loads((bridge.cache_dir / "jobs.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved[key]["tagged_meta"]["title"], "七里香")
 
 
 class SubscriptionTests(IntegrationTestCase):
@@ -723,6 +878,10 @@ class SubscriptionTests(IntegrationTestCase):
                 {"ref_id": "itunes:1", "track_id": "1", "title": "晴天", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 269000, "track_no": 3, "disc_no": 1, "isrc": "X1"},
                 {"ref_id": "itunes:2", "track_id": "2", "title": "晴天 (Live)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 269000, "track_no": 4, "disc_no": 1, "isrc": "X2"},
                 {"ref_id": "itunes:5", "track_id": "5", "title": "以父之名", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 342000, "track_no": 1, "disc_no": 1, "isrc": "X5"},
+                {"ref_id": "itunes:6", "track_id": "6", "title": "轨迹 (Kala)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 325000, "track_no": 6, "disc_no": 1, "isrc": "X6"},
+                {"ref_id": "itunes:7", "track_id": "7", "title": "断了的弦 (卡拉OK)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 290000, "track_no": 7, "disc_no": 1, "isrc": "X7"},
+                {"ref_id": "itunes:8", "track_id": "8", "title": "晴天 (Piano Version)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 260000, "track_no": 8, "disc_no": 1, "isrc": "X8"},
+                {"ref_id": "itunes:10", "track_id": "10", "title": "夜曲 (纯音乐)", "artist": "周杰伦", "album": "叶惠美", "duration_ms": 226000, "track_no": 9, "disc_no": 1, "isrc": "X10"},
             ],
             "a2": [{"ref_id": "itunes:9", "track_id": "9", "title": "以父之名 (Live)", "artist": "周杰伦", "album": "2004无与伦比演唱会 (Live)", "isrc": "X9"}],
             "a3": [{"ref_id": "itunes:4", "track_id": "4", "title": "说好不哭", "artist": "周杰伦", "album": "说好不哭 - Single", "duration_ms": 337000, "track_no": 1, "disc_no": 1, "isrc": "X4"}],
@@ -839,3 +998,33 @@ class SubscriptionTests(IntegrationTestCase):
         self.assertEqual(third["data"]["batch_synced"], 0)
         self.assertEqual(third["data"]["new_tracks"], 0)
         self.assertEqual(third["data"]["catalog_tracks"], 3)
+
+    def test_subscription_prunes_legacy_kala_pending_rows(self) -> None:
+        import sqlite3
+
+        base = self._fake_bridge()
+        data_dir = self.tmp / "subs-data-prune"
+        out = self._call(base, data_dir, "subscriptions.add", {"artist_id": "300117743", "include_singles": False})
+        self.assertTrue(out["ok"], out)
+        # Simulate pre-0.4.3 DB that already had a Kala track in pending state.
+        conn = sqlite3.connect(str(data_dir / "subscriptions.sqlite"))
+        with conn:
+            conn.execute(
+                "INSERT INTO tracks (ref_id, artist_id, track_id, title, artist, album, album_id, state, added_at, updated_at)"
+                " VALUES ('itunes:999', '300117743', '999', '轨迹 (Kala)', '周杰伦', '寻找周杰伦', 'a1', 'pending', 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO tracks (ref_id, artist_id, track_id, title, artist, album, album_id, state, added_at, updated_at)"
+                " VALUES ('itunes:998', '300117743', '998', 'Kalashnikov', 'Test', 'Album', 'a1', 'pending', 1, 1)"
+            )
+        conn.close()
+        tracks = self._call(base, data_dir, "subscriptions.tracks", {"state": "pending"})
+        titles = [t["title"] for t in tracks["data"]["items"]]
+        self.assertNotIn("轨迹 (Kala)", titles)
+        self.assertIn("Kalashnikov", titles)
+        listed = self._call(base, data_dir, "subscriptions.list")
+        self.assertEqual(listed["data"]["items"][0]["pending"], 3)  # 以父之名, 晴天, Kalashnikov
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 SERVICE = "hiro-bridge"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PLUGIN_ID = "hiro-apple-music"
 MAX_BODY_BYTES = 256 * 1024
 MAX_ITUNES_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -84,6 +84,7 @@ QUALITY_ALIASES = {
 }
 VALID_HIRO_QUALITIES = {"alac", "hi-res", "atmos", "ac3", "aac", "auto"}
 FILENAME_BAD_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 # Apple numeric storefront id -> ISO country code (same table as Hiro).
 STOREFRONT_COUNTRY_CODES = {
     "143441": "US", "143442": "FR", "143443": "DE", "143444": "GB", "143445": "AT",
@@ -132,6 +133,10 @@ def clamp_float(raw: Any, default: float, lo: float, hi: float) -> float:
 
 def clean_one_line(raw: Any, max_chars: int = 300) -> str:
     return re.sub(r"\s+", " ", str(raw or "")).strip()[:max_chars]
+
+
+def has_cjk(raw: Any) -> bool:
+    return bool(CJK_RE.search(str(raw or "")))
 
 
 def sanitize_filename(raw: Any, fallback: str = "hiro-track", max_chars: int = 160) -> str:
@@ -535,6 +540,17 @@ class AmpApiClient:
             offset += page
         return tracks
 
+    def lookup_song(self, track_id: str, country: str, lang: str) -> dict[str, Any] | None:
+        tid = re.sub(r"\D", "", str(track_id or ""))
+        if not tid:
+            return None
+        cc = (country or "US").lower()
+        parsed = self._get(f"/v1/catalog/{cc}/songs/{tid}", {"l": lang})
+        data = parsed.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return amp_track_from_song(data[0], country, lang)
+        return None
+
 
 def amp_track_from_song(song: dict[str, Any], country: str, lang: str) -> dict[str, Any] | None:
     """Map an amp-api song resource onto the iTunes Search item shape."""
@@ -576,6 +592,7 @@ def amp_track_from_song(song: dict[str, Any], country: str, lang: str) -> dict[s
         "trackId": int(track_id),
         "trackName": name,
         "artistName": artist,
+        "albumArtistName": clean_one_line(attrs.get("albumArtistName") or artist, 200),
         "collectionName": clean_one_line(attrs.get("albumName"), 300),
         "trackTimeMillis": max(0, min(duration, 86_400_000)),
         "trackViewUrl": view_url,
@@ -618,6 +635,7 @@ def track_from_itunes(item: dict[str, Any]) -> dict[str, Any] | None:
         "artist": artist,
         "artists": [artist],
         "album": clean_one_line(item.get("collectionName"), 300),
+        "album_artist": clean_one_line(item.get("albumArtistName") or artist, 200),
         "duration_ms": max(0, min(duration_ms, 86_400_000)),
         "cover_url": upgrade_artwork(item.get("artworkUrl100") or item.get("artworkUrl60")),
         "view_url": view_url,
@@ -626,6 +644,7 @@ def track_from_itunes(item: dict[str, Any]) -> dict[str, Any] | None:
         "platform_label": "Apple Music",
         "qualities": ["alac", "hi-res", "aac"],
         "country": str(item.get("country") or "").upper(),
+        "lang": str(item.get("_lang") or ""),
     }
 
 
@@ -1051,6 +1070,48 @@ class HiroBridge:
 
     # ---- catalog resolve -------------------------------------------------
 
+    def _lookup_track_localized(self, track_id: str) -> dict[str, Any] | None:
+        cc = self.effective_search_country()
+        if self.cfg.amp_search:
+            try:
+                amp_item = self.amp.lookup_song(track_id, cc, self.cfg.amp_lang)
+                track = track_from_itunes(amp_item or {})
+                if track:
+                    return track
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(
+                    f"[hiro-bridge] amp-api song lookup failed for {track_id}, falling back to iTunes: {clean_one_line(exc, 200)}\n"
+                )
+                sys.stderr.flush()
+        item = self.itunes.lookup(track_id, cc)
+        return track_from_itunes(item or {})
+
+    @staticmethod
+    def _apply_localized_hints(
+        track: dict[str, Any],
+        req_title: str,
+        req_artist: str,
+        req_album: str,
+    ) -> dict[str, Any]:
+        out = dict(track)
+        # When track metadata came from non-localized iTunes (e.g. US English names)
+        # but the caller already passed localized CJK metadata for this exact song ID,
+        # prefer the caller's localized names so embedded tags match Yuki's target.
+        if not out.get("lang"):
+            if req_title and has_cjk(req_title) and not has_cjk(out.get("title")):
+                out["title"] = req_title
+            if req_artist and has_cjk(req_artist) and not has_cjk(out.get("artist")):
+                out["artist"] = req_artist
+                out["artists"] = [req_artist]
+                out["album_artist"] = req_artist
+            if req_album and has_cjk(req_album) and not has_cjk(out.get("album")):
+                out["album"] = req_album
+        if not out.get("album") and req_album:
+            out["album"] = req_album
+        if not out.get("album_artist"):
+            out["album_artist"] = out.get("artist") or ""
+        return out
+
     def _track_from_ref(self, payload: dict[str, Any]) -> dict[str, Any]:
         ref = str(
             payload.get("ref_id")
@@ -1061,6 +1122,7 @@ class HiroBridge:
         ).strip()
         title = clean_one_line(payload.get("title"), 300)
         artist = clean_one_line(payload.get("artist"), 200)
+        album = clean_one_line(payload.get("album"), 300)
 
         # 1) Direct Apple Music URL.
         if ref.startswith("http://") or ref.startswith("https://"):
@@ -1069,14 +1131,19 @@ class HiroBridge:
             with self.lock:
                 cached = self.tracks.get(view_url) or (self.tracks.get(track_id) if track_id else None)
             if cached and cached.get("view_url") == view_url:
-                return dict(cached)
+                if self.cfg.amp_search and track_id and not cached.get("lang"):
+                    upgraded = self._lookup_track_localized(track_id)
+                    if upgraded and upgraded.get("lang"):
+                        upgraded["view_url"] = view_url
+                        self._remember_track(upgraded)
+                        return self._apply_localized_hints(upgraded, title, artist, album)
+                return self._apply_localized_hints(cached, title, artist, album)
             if track_id:
-                item = self.itunes.lookup(track_id, self.effective_search_country())
-                track = track_from_itunes(item or {})
+                track = self._lookup_track_localized(track_id)
                 if track:
                     track["view_url"] = view_url
                     self._remember_track(track)
-                    return track
+                    return self._apply_localized_hints(track, title, artist, album)
             if title and artist:
                 return {
                     "ref_id": view_url,
@@ -1084,7 +1151,8 @@ class HiroBridge:
                     "title": title,
                     "artist": artist,
                     "artists": [artist],
-                    "album": clean_one_line(payload.get("album"), 300),
+                    "album": album,
+                    "album_artist": artist,
                     "duration_ms": clamp_int(payload.get("duration_ms"), 0, 0, 86_400_000),
                     "cover_url": "",
                     "view_url": view_url,
@@ -1106,12 +1174,16 @@ class HiroBridge:
             with self.lock:
                 cached = self.tracks.get(f"itunes:{track_id}")
             if cached:
-                return dict(cached)
-            item = self.itunes.lookup(track_id, self.effective_search_country())
-            track = track_from_itunes(item or {})
+                if self.cfg.amp_search and not cached.get("lang"):
+                    upgraded = self._lookup_track_localized(track_id)
+                    if upgraded and upgraded.get("lang"):
+                        self._remember_track(upgraded)
+                        return self._apply_localized_hints(upgraded, title, artist, album)
+                return self._apply_localized_hints(cached, title, artist, album)
+            track = self._lookup_track_localized(track_id)
             if track:
                 self._remember_track(track)
-                return track
+                return self._apply_localized_hints(track, title, artist, album)
             raise BridgeError("not_found", f"iTunes 曲目 {track_id} 不存在或不可用", 404)
 
         # 3) Fallback: search by title + artist (never used for arbitrary URLs).
@@ -1123,7 +1195,7 @@ class HiroBridge:
                 track = track_from_itunes(results[0])
                 if track:
                     self._remember_track(track)
-                    return track
+                    return self._apply_localized_hints(track, title, artist, album)
         raise BridgeError("invalid_request", "缺少可解析的 ref_id（或 title）", 400)
 
     def _resolve_preview(self, track: dict[str, Any]) -> dict[str, Any]:
@@ -1225,6 +1297,74 @@ class HiroBridge:
 
     # ---- jobs ------------------------------------------------------------
 
+    @staticmethod
+    def _desired_tag_meta(src: dict[str, Any]) -> dict[str, str]:
+        meta: dict[str, str] = {}
+        title = clean_one_line(src.get("title"), 300)
+        artist = clean_one_line(src.get("artist"), 200)
+        album = clean_one_line(src.get("album"), 300)
+        album_artist = clean_one_line(src.get("album_artist") or artist, 200)
+        if title:
+            meta["title"] = title
+        if artist:
+            meta["artist"] = artist
+        if album:
+            meta["album"] = album
+        if album_artist:
+            meta["album_artist"] = album_artist
+        return meta
+
+    @staticmethod
+    def _ffmpeg_metadata_args(meta: dict[str, str]) -> list[str]:
+        args: list[str] = []
+        for k in ("title", "artist", "album", "album_artist"):
+            val = meta.get(k)
+            if val:
+                args.extend(["-metadata", f"{k}={val}"])
+        return args
+
+    def _retag_file_copy(self, src: Path, dst: Path, meta: dict[str, str]) -> bool:
+        if not meta:
+            return False
+        ext = src.suffix.lower()
+        cmd = [
+            self.cfg.ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-c:a",
+            "copy",
+            "-map_metadata",
+            "0",
+            *self._ffmpeg_metadata_args(meta),
+        ]
+        if ext in (".m4a", ".mp4"):
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(dst))
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=min(self.cfg.job_timeout_secs, 120),
+                env=os.environ.copy(),
+            )
+            if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+                return True
+            sys.stderr.write(f"[ffmpeg] metadata copy retag failed for {src.name}: {(proc.stderr or '')[-300:]}\n")
+            sys.stderr.flush()
+            return False
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"[ffmpeg] metadata copy retag error for {src.name}: {clean_one_line(exc, 200)}\n")
+            sys.stderr.flush()
+            return False
+
     def _ensure_job(self, track: dict[str, Any], quality: str) -> dict[str, Any]:
         url = track["view_url"]
         key = self._job_key(url, quality)
@@ -1242,9 +1382,12 @@ class HiroBridge:
                     "title": track.get("title") or "",
                     "artist": track.get("artist") or "",
                     "album": track.get("album") or "",
+                    "album_artist": track.get("album_artist") or track.get("artist") or "",
                     "duration_ms": int(track.get("duration_ms") or 0),
                     "filename": sanitize_filename(f"{track.get('artist') or ''} - {track.get('title') or ''}") + ".m4a",
                     "status": "queued",
+                    "retag_only": False,
+                    "tagged_meta": None,
                     "attempts": 0,
                     "error": None,
                     "file": "",
@@ -1258,14 +1401,33 @@ class HiroBridge:
                 submit = True
                 self._save_jobs_locked()
             elif job.get("status") == "ready":
+                for field in ("title", "artist", "album", "album_artist"):
+                    val = clean_one_line(track.get(field), 300)
+                    if val:
+                        job[field] = val
                 path = self.files_dir / str(job.get("file") or "")
                 if not path.is_file() or path.stat().st_size <= 0:
-                    job.update({"status": "queued", "error": None, "attempts": 0, "file": ""})
+                    job.update({"status": "queued", "retag_only": False, "tagged_meta": None, "error": None, "attempts": 0, "file": ""})
                     submit = True
+                else:
+                    desired_meta = self._desired_tag_meta(job)
+                    ext = path.suffix.lower()
+                    if (
+                        self.cfg.output_format == "flac"
+                        and desired_meta
+                        and job.get("tagged_meta") != desired_meta
+                        and ext in (".flac", ".m4a", ".mp4")
+                    ):
+                        job.update({"status": "queued", "retag_only": True, "error": None, "updated_at": now_ts()})
+                        submit = True
                 self._save_jobs_locked()
             elif job.get("status") == "error":
+                for field in ("title", "artist", "album", "album_artist"):
+                    val = clean_one_line(track.get(field), 300)
+                    if val:
+                        job[field] = val
                 if int(job.get("attempts") or 0) < self.cfg.max_attempts:
-                    job.update({"status": "queued", "error": None, "updated_at": now_ts()})
+                    job.update({"status": "queued", "retag_only": False, "error": None, "updated_at": now_ts()})
                     submit = True
                 self._save_jobs_locked()
             result = dict(job)
@@ -1278,8 +1440,12 @@ class HiroBridge:
             job = self.jobs.get(key)
             if not job or job.get("status") != "queued":
                 return
+            retag_only = bool(job.get("retag_only"))
+            existing_file = str(job.get("file") or "")
+            desired_meta = self._desired_tag_meta(job)
             job["status"] = "running"
-            job["attempts"] = int(job.get("attempts") or 0) + 1
+            if not retag_only:
+                job["attempts"] = int(job.get("attempts") or 0) + 1
             job["error"] = None
             job["updated_at"] = now_ts()
             url = str(job["url"])
@@ -1288,6 +1454,42 @@ class HiroBridge:
 
         work = self.work_dir / key
         try:
+            # Fast path: already-cached file whose embedded tags need updating
+            # (e.g. US-storefront English tags -> Apple official localized tags).
+            if retag_only and existing_file:
+                existing = self.files_dir / existing_file
+                if existing.is_file() and existing.stat().st_size > 0:
+                    shutil.rmtree(work, ignore_errors=True)
+                    work.mkdir(parents=True, exist_ok=True)
+                    ext = existing.suffix.lower() or ".flac"
+                    retagged = work / f"retagged{ext}"
+                    tagged_ok = self._retag_file_copy(existing, retagged, desired_meta)
+                    if tagged_ok:
+                        os.replace(str(retagged), str(existing))
+                    with self.lock:
+                        job = self.jobs.get(key)
+                        if not job:
+                            return
+                        updates: dict[str, Any] = {
+                            "status": "ready",
+                            "retag_only": False,
+                            "size": existing.stat().st_size,
+                            "filename": sanitize_filename(f"{job.get('artist') or ''} - {job.get('title') or ''}") + ext,
+                            "error": None,
+                            "updated_at": now_ts(),
+                        }
+                        if tagged_ok:
+                            updates["tagged_meta"] = desired_meta
+                        job.update(updates)
+                        self._save_jobs_locked()
+                    return
+                with self.lock:
+                    job = self.jobs.get(key)
+                    if job:
+                        job["retag_only"] = False
+                        job["attempts"] = int(job.get("attempts") or 0) + 1
+                        self._save_jobs_locked()
+
             # Yuki only forwards preferred_quality (not min_quality_floor), so the
             # requested hi-res is best-effort. If the track has no Hi-Res variant,
             # step down within the same job instead of failing before Yuki's own
@@ -1351,6 +1553,7 @@ class HiroBridge:
                 raise RuntimeError(last_message)
             if chosen is None or chosen.stat().st_size <= 0:
                 raise RuntimeError(last_message)
+            tagged_meta: dict[str, str] | None = None
             if self.cfg.output_format == "flac" and effective_quality in ("hi-res", "alac"):
                 flac_out = work / "output.flac"
                 try:
@@ -1372,6 +1575,7 @@ class HiroBridge:
                             "5",
                             "-map_metadata",
                             "0",
+                            *self._ffmpeg_metadata_args(desired_meta),
                             str(flac_out),
                         ],
                         capture_output=True,
@@ -1381,12 +1585,18 @@ class HiroBridge:
                     )
                     if conv.returncode == 0 and flac_out.is_file() and flac_out.stat().st_size > 0:
                         chosen = flac_out
+                        tagged_meta = desired_meta or None
                     else:
                         sys.stderr.write(f"[ffmpeg] FLAC transcode failed for {key}: {(conv.stderr or '')[-300:]}\n")
                         sys.stderr.flush()
                 except Exception as exc:
                     sys.stderr.write(f"[ffmpeg] FLAC transcode error for {key}: {clean_one_line(exc, 200)}\n")
                     sys.stderr.flush()
+            elif self.cfg.output_format == "flac" and desired_meta and chosen.suffix.lower() in (".m4a", ".mp4"):
+                retagged = work / f"tagged{chosen.suffix.lower()}"
+                if self._retag_file_copy(chosen, retagged, desired_meta):
+                    chosen = retagged
+                    tagged_meta = desired_meta
             ext = chosen.suffix.lower() or ".m4a"
             if ext not in AUDIO_MIME:
                 ext = ".m4a"
@@ -1399,10 +1609,12 @@ class HiroBridge:
                 job.update(
                     {
                         "status": "ready",
+                        "retag_only": False,
+                        "tagged_meta": tagged_meta,
                         "file": dest.name,
                         "size": dest.stat().st_size,
                         "mime": AUDIO_MIME.get(ext, "audio/mp4"),
-                        "filename": (Path(str(job.get("filename") or "track")).stem[:150] + ext),
+                        "filename": sanitize_filename(f"{job.get('artist') or ''} - {job.get('title') or ''}") + ext,
                         "effective_quality": effective_quality,
                         "error": None,
                         "updated_at": now_ts(),

@@ -45,8 +45,12 @@ def main() -> int:
     if not out:
         print("fake hiro: missing -o", file=sys.stderr)
         return 2
-    payload = (b"FAKE-AUDIO-" + quality.encode("utf-8") + b":" + bytes(range(256)) * 80)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
+    src_audio = os.environ.get("FAKE_HIRO_AUDIO_FILE")
+    if src_audio and Path(src_audio).is_file():
+        payload = Path(src_audio).read_bytes()
+    else:
+        payload = (b"FAKE-AUDIO-" + quality.encode("utf-8") + b":" + bytes(range(256)) * 80)
     Path(out).write_bytes(payload)
     print(json.dumps({"ok": True, "out": out, "quality": quality, "size": len(payload)}))
     return 0

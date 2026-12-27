@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "hiro-apple-music"
-PLUGIN_VERSION = "0.4.2"
+PLUGIN_VERSION = "0.4.3"
 MAX_STDIN_BYTES = 2 * 1024 * 1024
 MAX_BRIDGE_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_COUNTRY = "auto"
@@ -36,7 +36,21 @@ USER_AGENT = "Yuki-Hiro-AppleMusic/0.1"
 # Words that mark a non-studio recording; kept out of artist subscriptions
 # (scope: studio albums + singles, no live/concert/instrumental/karaoke).
 LIVE_WORDS = ("live", "演唱会", "演唱會", "concert", "巡演", "unplugged", "不插电", "不插電")
-NON_STUDIO_WORDS = ("伴奏", "instrumental", "karaoke", "ktv", "demo", "翻唱")
+NON_STUDIO_WORDS = (
+    "伴奏",
+    "instrumental",
+    "karaoke",
+    "ktv",
+    "卡拉",
+    "纯音乐",
+    "純音樂",
+    "piano version",
+    "钢琴版",
+    "鋼琴版",
+    "demo",
+    "翻唱",
+)
+KALA_RE = re.compile(r"(?<![a-z])kala(?![a-z])")
 REMIX_WORDS = ("remix", "dj版", "dj 版")
 SUBSCRIPTION_PAGE_LIMIT = 1000
 SYNC_DEFAULT_BATCH_ALBUMS = 15
@@ -280,7 +294,32 @@ def _has_any(text: str, words: tuple[str, ...]) -> bool:
 
 
 def _is_non_studio(text: str) -> bool:
-    return _has_any(text, LIVE_WORDS) or _has_any(text, NON_STUDIO_WORDS)
+    low = (text or "").lower()
+    return _has_any(low, LIVE_WORDS) or _has_any(low, NON_STUDIO_WORDS) or bool(KALA_RE.search(low))
+
+
+def _prune_non_studio_pending(conn: sqlite3.Connection, artist_id: str | None = None) -> int:
+    sql = "SELECT ref_id, title, album FROM tracks WHERE state IN ('pending','failed')"
+    args: list[Any] = []
+    if artist_id:
+        sql += " AND artist_id=?"
+        args.append(artist_id)
+    rows = conn.execute(sql, args).fetchall()
+    to_skip = [
+        str(r["ref_id"])
+        for r in rows
+        if _is_non_studio(r["title"]) or _is_non_studio(r["album"]) or _has_any(r["title"], REMIX_WORDS)
+    ]
+    if not to_skip:
+        return 0
+    now = int(time.time())
+    with conn:
+        for ref_id in to_skip:
+            conn.execute(
+                "UPDATE tracks SET state='skipped', updated_at=? WHERE ref_id=?",
+                (now, ref_id),
+            )
+    return len(to_skip)
 
 
 def _artist_id(raw: Any) -> str:
@@ -481,6 +520,8 @@ def _sync_artist(
                 (artist_id,),
             )
 
+    _prune_non_studio_pending(conn, artist_id)
+
     total_tracks = conn.execute(
         "SELECT COUNT(*) FROM tracks WHERE artist_id=?", (artist_id,)
     ).fetchone()[0]
@@ -525,6 +566,7 @@ def _row_to_track(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _list_subscriptions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    _prune_non_studio_pending(conn)
     out: list[dict[str, Any]] = []
     rows = conn.execute("SELECT * FROM subs ORDER BY created_at ASC").fetchall()
     for sub in rows:
@@ -554,6 +596,8 @@ def _list_subscriptions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def _subscription_tracks(conn: sqlite3.Connection, artist_id: str | None, state: str | None, limit: int) -> list[dict[str, Any]]:
+    if state in (None, "pending"):
+        _prune_non_studio_pending(conn, artist_id)
     sql = "SELECT * FROM tracks WHERE 1=1"
     args: list[Any] = []
     if artist_id:

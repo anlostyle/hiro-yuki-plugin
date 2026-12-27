@@ -336,14 +336,16 @@
     });
   }
 
+  var IMPORT_BATCH_SIZE = 15;
+
   async function importPendingTracks() {
     var btn = $("subsImportBtn");
     var prog = $("subsProgress");
     if (!btn || btn.disabled) return;
     btn.disabled = true;
     try {
-      // 取一批（最多 50）逐首提交
-      var listData = await callAction("subscriptions.tracks", { state: "pending", limit: 50 }, "读取待下载曲目失败");
+      // 取一批（默认 15 首，避免并发过高触发下载拥堵）逐首提交
+      var listData = await callAction("subscriptions.tracks", { state: "pending", limit: IMPORT_BATCH_SIZE }, "读取待下载曲目失败");
       var list = Array.isArray(listData.items) ? listData.items : [];
       if (!list.length) { subsMsg("没有待下载的曲目。", "ok"); return; }
       var ok = 0, fail = 0, dup = 0, lastErr = "";

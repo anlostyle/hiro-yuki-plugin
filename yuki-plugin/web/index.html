@@ -68,7 +68,7 @@
         <h2 class="yk-card-title">歌手订阅</h2>
         <span class="yk-badge" id="subsBadge">未加载</span>
       </div>
-      <p class="lead">订阅歌手后，插件会定期列出其美区正专 + 单曲（自动跳过 Live / 演唱会 / 伴奏 / 卡拉OK / Demo），你可以一键把未入库的曲目提交给 Yuki 下载入库。</p>
+      <p class="lead">订阅歌手后，插件会定期列出其正专 + 单曲（自动跳过 Live / 演唱会 / 伴奏 / Kala / 卡拉OK / 纯音乐 / 钢琴版 / Demo），你可以分批将未入库的曲目提交给 Yuki 下载入库。</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0;">
         <input class="yk-input" id="subsQuery" type="text" placeholder="搜索歌手，例如 周杰伦" style="flex:1;min-width:180px;" />
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsSearchBtn" type="button">搜索歌手</button>
@@ -83,7 +83,7 @@
       </div>
       <div class="msg" id="subsMsg" role="status"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
-        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsImportBtn" type="button">提交待下载曲目</button>
+        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsImportBtn" type="button">提交待下载曲目（15 首/批）</button>
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsRefreshBtn" type="button">刷新列表</button>
         <span class="msg" id="subsProgress" style="margin:0;"></span>
       </div>
@@ -96,6 +96,6 @@
   </main>
 
   <script src="/assets/ui-kit.js"></script>
-  <script src="./app.js?v=0.4.2"></script>
+  <script src="./app.js?v=0.4.3"></script>
 </body>
 </html>

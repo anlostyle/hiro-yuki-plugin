@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "hiro-apple-music"
-PLUGIN_VERSION = "0.4.3"
+PLUGIN_VERSION = "0.4.4"
 MAX_STDIN_BYTES = 2 * 1024 * 1024
 MAX_BRIDGE_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_COUNTRY = "auto"
@@ -575,7 +575,8 @@ def _list_subscriptions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "SELECT state, COUNT(*) FROM tracks WHERE artist_id=? GROUP BY state", (sub["artist_id"],)
             ).fetchall()
         )
-        total = sum(counts.values())
+        skipped = counts.get("skipped", 0)
+        total = sum(v for k, v in counts.items() if k != "skipped")
         out.append(
             {
                 "artist_id": sub["artist_id"],
@@ -588,15 +589,18 @@ def _list_subscriptions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "last_error": sub["last_error"],
                 "total": total,
                 "pending": counts.get("pending", 0) + counts.get("failed", 0),
+                "pending_fresh": counts.get("pending", 0),
+                "failed": counts.get("failed", 0),
                 "queued": counts.get("queued", 0),
                 "imported": counts.get("imported", 0),
+                "skipped": skipped,
             }
         )
     return out
 
 
 def _subscription_tracks(conn: sqlite3.Connection, artist_id: str | None, state: str | None, limit: int) -> list[dict[str, Any]]:
-    if state in (None, "pending"):
+    if state in (None, "pending", "pending_only"):
         _prune_non_studio_pending(conn, artist_id)
     sql = "SELECT * FROM tracks WHERE 1=1"
     args: list[Any] = []
@@ -606,10 +610,15 @@ def _subscription_tracks(conn: sqlite3.Connection, artist_id: str | None, state:
     if state:
         if state == "pending":
             sql += " AND state IN ('pending','failed')"
+        elif state == "pending_only":
+            sql += " AND state='pending'"
         else:
             sql += " AND state=?"
             args.append(state)
-    sql += " ORDER BY is_single ASC, release_date ASC, disc_no ASC, track_no ASC, title ASC LIMIT ?"
+    sql += (
+        " ORDER BY CASE WHEN state='pending' THEN 0 ELSE 1 END,"
+        " is_single ASC, release_date ASC, disc_no ASC, track_no ASC, title ASC LIMIT ?"
+    )
     args.append(limit)
     rows = conn.execute(sql, args).fetchall()
     return [_row_to_track(r) for r in rows]

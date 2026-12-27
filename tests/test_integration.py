@@ -1090,6 +1090,14 @@ class SubscriptionTests(IntegrationTestCase):
         self.assertIn("Kalashnikov", titles)
         listed = self._call(base, data_dir, "subscriptions.list")
         self.assertEqual(listed["data"]["items"][0]["pending"], 3)  # 以父之名, 晴天, Kalashnikov
+        self.assertEqual(listed["data"]["items"][0]["skipped"], 1)  # 轨迹 (Kala)
+        self.assertEqual(listed["data"]["items"][0]["total"], 3)  # excludes skipped
+
+        # Pending rows must be ordered ahead of failed rows so auto-batch never loops on failures.
+        self._call(base, data_dir, "subscriptions.mark", {"ref_ids": ["itunes:5"], "state": "failed"})
+        ordered = self._call(base, data_dir, "subscriptions.tracks", {"state": "pending"})
+        self.assertEqual(ordered["data"]["items"][-1]["ref_id"], "itunes:5")
+        self.assertEqual(ordered["data"]["items"][-1]["state"], "failed")
 
 
 if __name__ == "__main__":

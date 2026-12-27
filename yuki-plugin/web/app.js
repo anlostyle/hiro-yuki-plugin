@@ -154,14 +154,22 @@
     var box = $("subsList");
     if (!box) return;
     clear(box);
+    subsState.artists = Array.isArray(items) ? items : [];
     if (!items || !items.length) {
       box.appendChild(make("div", "empty", "还没有订阅歌手。搜索并订阅一个歌手开始。"));
       return;
     }
     items.forEach(function (it) {
       var row = make("div", "subs-row");
-      var info = (it.name || it.artist_id) + " · 共 " + (it.total || 0) + " 首 · 待下载 " + (it.pending || 0) + " · 已入库 " + (it.imported || 0);
-      row.appendChild(make("span", "grow", info));
+      var parts = [
+        (it.name || it.artist_id),
+        "共 " + (it.total || 0) + " 首",
+        "待下载 " + (it.pending || 0)
+      ];
+      if (it.queued) parts.push("已提交 " + it.queued);
+      parts.push("已入库 " + (it.imported || 0));
+      if (it.skipped) parts.push("已过滤 " + it.skipped);
+      row.appendChild(make("span", "grow", parts.join(" · ")));
       var syncBtn = make("button", "yk-btn yk-btn-secondary yk-btn-sm", "同步");
       syncBtn.type = "button";
       syncBtn.addEventListener("click", function () { syncSubscription(it.artist_id); });
@@ -174,13 +182,97 @@
     });
   }
 
-  async function loadSubscriptions() {
+  function normKey(text) {
+    return String(text || "").trim().toLowerCase().replace(/\s+/g, " ");
+  }
+
+  async function fetchLibraryTitlesForArtist(artistName) {
+    var q = encodeURIComponent(String(artistName || "").trim());
+    if (!q) return null;
+    var url = "/api/library/recordings?q=" + q + "&limit=1000";
+    try {
+      var headers = { "Accept": "application/json" };
+      var resp = await fetch(url, { method: "GET", credentials: "same-origin", headers: headers });
+      if (!resp || !resp.ok) return null;
+      var body = await resp.json();
+      var recs = Array.isArray(body && body.items)
+        ? body.items
+        : (Array.isArray(body && body.recordings) ? body.recordings : null);
+      if (!recs) return null;
+      var titles = new Set();
+      recs.forEach(function (r) {
+        if (r && r.title) titles.add(normKey(r.title));
+      });
+      return titles;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function reconcileImported(opts) {
+    var silent = Boolean(opts && opts.silent);
+    var artists = subsState.artists || [];
+    if (!artists.length) {
+      if (!silent) subsMsg("当前没有已订阅歌手。", "warn");
+      return { updated: 0, supported: true };
+    }
+    var updated = 0;
+    var anyOk = false;
+    for (var i = 0; i < artists.length; i += 1) {
+      var sub = artists[i];
+      if (!sub || (!sub.queued && !sub.pending)) continue;
+      var libTitles = await fetchLibraryTitlesForArtist(sub.name);
+      if (!libTitles) continue;
+      anyOk = true;
+      var matchedRefs = [];
+      var statesToCheck = ["queued", "pending"];
+      for (var s = 0; s < statesToCheck.length; s += 1) {
+        var td = await callAction("subscriptions.tracks", {
+          artist_id: sub.artist_id,
+          state: statesToCheck[s],
+          limit: 1000,
+        }, "读取曲目列表失败");
+        var list = Array.isArray(td.items) ? td.items : [];
+        for (var j = 0; j < list.length; j += 1) {
+          var tr = list[j];
+          if (tr && tr.ref_id && libTitles.has(normKey(tr.title))) {
+            matchedRefs.push(tr.ref_id);
+          }
+        }
+      }
+      if (matchedRefs.length) {
+        await callAction("subscriptions.mark", { ref_ids: matchedRefs, state: "imported" }, "更新入库状态失败");
+        updated += matchedRefs.length;
+      }
+    }
+    if (updated > 0) {
+      await loadSubscriptions({ skipReconcile: true });
+    }
+    if (!silent) {
+      if (!anyOk) {
+        subsMsg("当前页面环境无法直接读取曲库接口，将在提交时自动按宿主去重结果同步「已入库」状态。", "warn");
+      } else if (updated > 0) {
+        subsMsg("对账完成：已将 " + updated + " 首曲库中已有歌曲更新为「已入库」。", "ok");
+      } else {
+        subsMsg("对账完成：所有已入库曲目状态已是最新。", "ok");
+      }
+    }
+    return { updated: updated, supported: anyOk };
+  }
+
+  var initialReconcileDone = false;
+
+  async function loadSubscriptions(opts) {
     try {
       var d = await callAction("subscriptions.list", {}, "读取订阅失败");
       var items = Array.isArray(d.items) ? d.items : [];
       renderSubsList(items);
       var badge = $("subsBadge");
       if (badge) badge.textContent = "已订阅 " + items.length + " 位歌手";
+      if (!initialReconcileDone && !(opts && opts.skipReconcile) && items.some(function (x) { return (x.queued || 0) > 0; })) {
+        initialReconcileDone = true;
+        reconcileImported({ silent: true });
+      }
     } catch (err) {
       subsMsg("读取订阅失败：" + (err && err.message ? err.message : String(err)), "err");
     }
@@ -337,47 +429,194 @@
   }
 
   var IMPORT_BATCH_SIZE = 15;
+  var AUTO_BATCH_COOLDOWN_SECS = 20;
+  var importRunning = false;
+  var autoStopRequested = false;
+
+  function setImportButtonsState(mode) {
+    var singleBtn = $("subsImportBtn");
+    var autoBtn = $("subsAutoImportBtn");
+    var recBtn = $("subsReconcileBtn");
+    if (mode === "single") {
+      if (singleBtn) singleBtn.disabled = true;
+      if (autoBtn) autoBtn.disabled = true;
+      if (recBtn) recBtn.disabled = true;
+    } else if (mode === "auto") {
+      if (singleBtn) singleBtn.disabled = true;
+      if (autoBtn) {
+        autoBtn.disabled = false;
+        autoBtn.textContent = "暂停自动提交";
+      }
+      if (recBtn) recBtn.disabled = true;
+    } else {
+      if (singleBtn) singleBtn.disabled = false;
+      if (autoBtn) {
+        autoBtn.disabled = false;
+        autoBtn.textContent = "全部自动提交（可暂停）";
+      }
+      if (recBtn) recBtn.disabled = false;
+    }
+  }
+
+  function sleepInterruptible(secs, onTick) {
+    return new Promise(function (resolve) {
+      var endAt = Date.now() + secs * 1000;
+      function step() {
+        if (autoStopRequested) { resolve(false); return; }
+        var left = Math.ceil((endAt - Date.now()) / 1000);
+        if (left <= 0) { resolve(true); return; }
+        if (onTick) onTick(left);
+        setTimeout(step, 250);
+      }
+      step();
+    });
+  }
+
+  async function runOneImportBatch(opts) {
+    var prog = $("subsProgress");
+    var attempted = (opts && opts.attempted) || null;
+    var prefix = (opts && opts.prefix) || "";
+    var listData = await callAction("subscriptions.tracks", { state: "pending", limit: IMPORT_BATCH_SIZE }, "读取待下载曲目失败");
+    var rawList = Array.isArray(listData.items) ? listData.items : [];
+    var list = attempted ? rawList.filter(function (t) { return t && !attempted.has(t.ref_id); }) : rawList;
+    if (!list.length) {
+      return { total: 0, ok: 0, dup: 0, fail: 0, lastErr: "", stopped: false };
+    }
+    var ok = 0, fail = 0, dup = 0, lastErr = "", stopped = false;
+    for (var i = 0; i < list.length; i += 1) {
+      if (opts && opts.interruptible && autoStopRequested) {
+        stopped = true;
+        break;
+      }
+      var t = list[i];
+      if (attempted) attempted.add(t.ref_id);
+      if (prog) prog.textContent = prefix + "提交中 " + (i + 1) + "/" + list.length + "（" + (t.title || "") + "）…";
+      try {
+        var res = await importOneTrack(t);
+        if (res && res.ok) {
+          if (res.duplicate || res.skipped) {
+            dup += 1;
+            await callAction("subscriptions.mark", { ref_ids: [t.ref_id], state: "imported" });
+          } else {
+            ok += 1;
+            await callAction("subscriptions.mark", { ref_ids: [t.ref_id], state: "queued" });
+          }
+        } else {
+          fail += 1;
+          lastErr = (res && (res.message || res.error)) || "宿主拒绝导入";
+          await callAction("subscriptions.mark", { ref_ids: [t.ref_id], state: "failed" });
+        }
+      } catch (e) {
+        fail += 1;
+        lastErr = e && e.message ? e.message : String(e);
+      }
+    }
+    return { total: list.length, ok: ok, dup: dup, fail: fail, lastErr: lastErr, stopped: stopped };
+  }
 
   async function importPendingTracks() {
-    var btn = $("subsImportBtn");
     var prog = $("subsProgress");
-    if (!btn || btn.disabled) return;
-    btn.disabled = true;
+    if (importRunning) return;
+    importRunning = true;
+    autoStopRequested = false;
+    setImportButtonsState("single");
     try {
-      // 取一批（默认 15 首，避免并发过高触发下载拥堵）逐首提交
-      var listData = await callAction("subscriptions.tracks", { state: "pending", limit: IMPORT_BATCH_SIZE }, "读取待下载曲目失败");
-      var list = Array.isArray(listData.items) ? listData.items : [];
-      if (!list.length) { subsMsg("没有待下载的曲目。", "ok"); return; }
-      var ok = 0, fail = 0, dup = 0, lastErr = "";
-      for (var i = 0; i < list.length; i += 1) {
-        var t = list[i];
-        if (prog) prog.textContent = "提交中 " + (i + 1) + "/" + list.length + "…";
-        try {
-          var res = await importOneTrack(t);
-          if (res && res.ok) {
-            if (res.duplicate || res.skipped) dup += 1; else ok += 1;
-            await callAction("subscriptions.mark", { ref_ids: [t.ref_id], state: "queued" });
-          } else {
-            fail += 1;
-            lastErr = (res && (res.message || res.error)) || "宿主拒绝导入";
-            await callAction("subscriptions.mark", { ref_ids: [t.ref_id], state: "failed" });
-          }
-        } catch (e) {
-          fail += 1;
-          lastErr = e && e.message ? e.message : String(e);
-        }
-      }
+      var r = await runOneImportBatch({ interruptible: false });
       if (prog) prog.textContent = "";
-      var summary = "本轮提交完成：成功 " + ok + " 首，已存在跳过 " + dup + " 首，失败 " + fail + " 首。";
-      if (fail && lastErr) summary += "（最近错误：" + lastErr + "）";
-      else summary += "可再次点击继续下一批。";
-      subsMsg(summary, fail ? "warn" : "ok");
-      await loadSubscriptions();
+      if (!r.total) {
+        subsMsg("没有待下载的曲目。", "ok");
+        return;
+      }
+      var summary = "本批提交完成：新提交 " + r.ok + " 首，已在曲库 " + r.dup + " 首，失败 " + r.fail + " 首。";
+      if (r.fail && r.lastErr) summary += "（最近错误：" + r.lastErr + "）";
+      else summary += "可点「全部自动提交」连续收完剩余曲目。";
+      subsMsg(summary, r.fail ? "warn" : "ok");
+      await loadSubscriptions({ skipReconcile: true });
     } catch (err) {
       if (prog) prog.textContent = "";
       subsMsg("提交失败：" + (err && err.message ? err.message : String(err)), "err");
     } finally {
-      btn.disabled = false;
+      importRunning = false;
+      setImportButtonsState("idle");
+    }
+  }
+
+  async function autoImportAllTracks() {
+    var prog = $("subsProgress");
+    if (importRunning) {
+      autoStopRequested = true;
+      if (prog) prog.textContent = "正在暂停，当前曲目完成后立即停止…";
+      return;
+    }
+    importRunning = true;
+    autoStopRequested = false;
+    setImportButtonsState("auto");
+    var totalOk = 0, totalDup = 0, totalFail = 0, batches = 0, lastErr = "";
+    var attempted = new Set();
+    try {
+      while (!autoStopRequested) {
+        batches += 1;
+        var r = await runOneImportBatch({
+          interruptible: true,
+          attempted: attempted,
+          prefix: "第 " + batches + " 批 · ",
+        });
+        totalOk += r.ok;
+        totalDup += r.dup;
+        totalFail += r.fail;
+        if (r.lastErr) lastErr = r.lastErr;
+        await loadSubscriptions({ skipReconcile: true });
+        if (!r.total) {
+          if (prog) prog.textContent = "";
+          subsMsg(
+            "全部待下载曲目已处理完毕！累计新提交 " + totalOk + " 首，已在曲库 " + totalDup + " 首，失败 " + totalFail + " 首。",
+            totalFail ? "warn" : "ok"
+          );
+          reconcileImported({ silent: true });
+          return;
+        }
+        if (r.stopped || autoStopRequested) {
+          if (prog) prog.textContent = "";
+          subsMsg(
+            "已暂停自动提交：累计新提交 " + totalOk + " 首，已在曲库 " + totalDup + " 首，失败 " + totalFail + " 首。随时可再次点击继续。",
+            "warn"
+          );
+          return;
+        }
+        if (r.ok === 0 && r.dup === 0 && r.fail > 0) {
+          if (prog) prog.textContent = "";
+          subsMsg(
+            "本批全部失败，已自动暂停以避免空转：累计新提交 " + totalOk + " 首，失败 " + totalFail + " 首" +
+            (lastErr ? "（最近错误：" + lastErr + "）" : "") + "。",
+            "err"
+          );
+          return;
+        }
+        subsMsg(
+          "第 " + batches + " 批完成（累计新提交 " + totalOk + " · 已在库 " + totalDup + " · 失败 " + totalFail + "），准备继续下一批…",
+          "ok"
+        );
+        // 如果本批全是已在曲库跳过的歌，只需短暂停顿 1 秒；否则节流等待 20 秒让 Yuki 消化下载队列
+        var waitSecs = r.ok > 0 ? AUTO_BATCH_COOLDOWN_SECS : 1;
+        var keptGoing = await sleepInterruptible(waitSecs, function (left) {
+          if (prog) prog.textContent = "节流等待 " + left + "s 后自动提交下一批（随时可点暂停）…";
+        });
+        if (!keptGoing) {
+          if (prog) prog.textContent = "";
+          subsMsg(
+            "已暂停自动提交：累计新提交 " + totalOk + " 首，已在曲库 " + totalDup + " 首，失败 " + totalFail + " 首。",
+            "warn"
+          );
+          return;
+        }
+      }
+    } catch (err) {
+      if (prog) prog.textContent = "";
+      subsMsg("自动提交中断：" + (err && err.message ? err.message : String(err)), "err");
+    } finally {
+      importRunning = false;
+      autoStopRequested = false;
+      setImportButtonsState("idle");
     }
   }
 
@@ -385,7 +624,9 @@
   if ($("subsQuery")) $("subsQuery").addEventListener("keydown", function (ev) { if (ev.key === "Enter") searchArtists(); });
   if ($("subsAddBtn")) $("subsAddBtn").addEventListener("click", addSubscription);
   if ($("subsImportBtn")) $("subsImportBtn").addEventListener("click", importPendingTracks);
-  if ($("subsRefreshBtn")) $("subsRefreshBtn").addEventListener("click", loadSubscriptions);
+  if ($("subsAutoImportBtn")) $("subsAutoImportBtn").addEventListener("click", autoImportAllTracks);
+  if ($("subsReconcileBtn")) $("subsReconcileBtn").addEventListener("click", function () { reconcileImported({ silent: false }); });
+  if ($("subsRefreshBtn")) $("subsRefreshBtn").addEventListener("click", function () { loadSubscriptions({ skipReconcile: false }); });
   if ($("subsCard")) loadSubscriptions();
 
   $("refreshBtn").addEventListener("click", loadHealth);

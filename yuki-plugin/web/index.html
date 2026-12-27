@@ -83,7 +83,9 @@
       </div>
       <div class="msg" id="subsMsg" role="status"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
-        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsImportBtn" type="button">提交待下载曲目（15 首/批）</button>
+        <button class="yk-btn yk-btn-primary yk-btn-sm" id="subsAutoImportBtn" type="button">全部自动提交（可暂停）</button>
+        <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsImportBtn" type="button">仅提交一批（15 首）</button>
+        <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsReconcileBtn" type="button">对账已入库</button>
         <button class="yk-btn yk-btn-secondary yk-btn-sm" id="subsRefreshBtn" type="button">刷新列表</button>
         <span class="msg" id="subsProgress" style="margin:0;"></span>
       </div>
@@ -96,6 +98,6 @@
   </main>
 
   <script src="/assets/ui-kit.js"></script>
-  <script src="./app.js?v=0.4.3"></script>
+  <script src="./app.js?v=0.4.4"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "hiro-apple-music",
   "name": "Hiro · Apple Music 音源",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "min_yuki_version": "0.14.0",
   "description": "通过 Hiro Bridge 将 Apple Music 搜索、公开片段试听与账号授权下载/解密接入 Yuki 发现页。完整导入由 Hiro 在独立 Bridge 中完成并回传音频；Yuki 插件进程本身不持有 Apple 凭据，也不直接写曲库文件。",
   "runtime": "command",

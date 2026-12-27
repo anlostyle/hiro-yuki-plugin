@@ -183,30 +183,50 @@
   }
 
   function normKey(text) {
-    return String(text || "").trim().toLowerCase().replace(/\s+/g, " ");
+    return String(text || "")
+      .replace(/（/g, "(")
+      .replace(/）/g, ")")
+      .replace(/【/g, "[")
+      .replace(/】/g, "]")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
   }
 
   async function fetchLibraryTitlesForArtist(artistName) {
     var q = encodeURIComponent(String(artistName || "").trim());
     if (!q) return null;
-    var url = "/api/library/recordings?q=" + q + "&limit=1000";
-    try {
-      var headers = { "Accept": "application/json" };
-      var resp = await fetch(url, { method: "GET", credentials: "same-origin", headers: headers });
-      if (!resp || !resp.ok) return null;
-      var body = await resp.json();
-      var recs = Array.isArray(body && body.items)
-        ? body.items
-        : (Array.isArray(body && body.recordings) ? body.recordings : null);
-      if (!recs) return null;
-      var titles = new Set();
-      recs.forEach(function (r) {
-        if (r && r.title) titles.add(normKey(r.title));
-      });
-      return titles;
-    } catch (_) {
-      return null;
+    var titles = new Set();
+    var pageSize = 200;
+    var offset = 0;
+    var maxPages = 25;
+    for (var page = 0; page < maxPages; page += 1) {
+      var url = "/api/library/recordings?q=" + q + "&limit=" + pageSize + "&offset=" + offset;
+      try {
+        var resp = await fetch(url, {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" },
+        });
+        if (!resp || !resp.ok) return page === 0 ? null : titles;
+        var body = await resp.json();
+        var recs = Array.isArray(body && body.items)
+          ? body.items
+          : (Array.isArray(body && body.recordings) ? body.recordings : null);
+        if (!recs) return page === 0 ? null : titles;
+        recs.forEach(function (r) {
+          if (r && r.title) titles.add(normKey(r.title));
+        });
+        offset += recs.length;
+        var total = Number((body && body.total) || 0);
+        if (!recs.length || recs.length < pageSize || (total > 0 && offset >= total)) {
+          break;
+        }
+      } catch (_) {
+        return page === 0 ? null : titles;
+      }
     }
+    return titles;
   }
 
   async function reconcileImported(opts) {

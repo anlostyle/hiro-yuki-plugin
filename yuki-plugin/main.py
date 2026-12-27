@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "hiro-apple-music"
-PLUGIN_VERSION = "0.4.5"
+PLUGIN_VERSION = "0.4.6"
 MAX_STDIN_BYTES = 2 * 1024 * 1024
 MAX_BRIDGE_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_COUNTRY = "auto"
